@@ -20,6 +20,11 @@ def summarize(result):
             "pages",
             "state",
             "keyword",
+            "folders_only",
+            "prefix",
+            "include_counts",
+            "matched",
+            "counts",
         )
         if k in result
     }
@@ -39,6 +44,10 @@ def summarize(result):
             file_states=dict(states),
             scope="total 是目录总项数，其他统计仅含本页筛选结果",
         )
+        if "matched" in result:
+            out["scope"] = "total 为筛选前总数，matched 为全目录匹配数。顶层 folders、files、file_states 仅含本页"
+            if "counts" in result:
+                out["scope"] += "。counts 中的 folders、files 为筛选前全目录数量"
     elif result["view"] == "versions":
         out.update(
             name=result["source"].get("docName"),

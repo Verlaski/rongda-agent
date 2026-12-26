@@ -1,0 +1,185 @@
+"""Offline checks for an installed core. The installer itself only needs Python."""
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import threading
+
+
+MIME = "text/html;profile=mcp-app"
+AUX = "com.google.antigravity/ui"
+PANEL = "open_rongda_panel"
+REQUIRED = {"rongda_help", "whoami", "list_documents", "list_versions", "read_document",
+            "download_selection", "prepare_upload_batch", "begin_edit", "commit_edit", "abort_edit"}
+CLI_MODULES = {"httpx", "qrcode", "PIL", "docx", "openpyxl", "pypdf", "qcloud_cos", "crcmod",
+               "win32cred", "win32crypt", "win32com", "win32event", "keyring"}
+
+
+class ProbeError(Exception):
+    """Only locally generated messages may reach the installer."""
+
+
+def _check(condition, message):
+    if not condition:
+        raise ProbeError(message)
+
+
+def _python(root):
+    return root / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+
+
+def _cli(command, env, scripts, timeout):
+    check = subprocess.run([*command, "rongda.py", "doctor"], env=env, cwd=scripts,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           timeout=timeout)
+    _check(check.returncode == 0, "CLI doctor 无法启动，请检查虚拟环境与依赖。")
+    data = json.loads(check.stdout)
+    if data.get("ready") is not True:
+        # Don't include paths, environment variables or untrusted stderr in diagnostics.
+        missing = [m for m in data.get("missing", []) if m in CLI_MODULES]
+        if data.get("system_curl") is False:
+            missing.append("curl")
+        raise ProbeError("CLI 依赖缺失：" + "、".join(missing) if missing else "CLI 环境未就绪，请核对系统和 Python 版本。")
+
+
+def _handshake(proc, report, antigravity):
+    sequence = 0
+
+    def request(method, params=None, *, notify=False):
+        nonlocal sequence
+        sequence += 1
+        message = dict(jsonrpc="2.0", method=method, params=params or {})
+        if not notify:
+            message["id"] = sequence
+        proc.stdin.write((json.dumps(message) + "\n").encode())
+        proc.stdin.flush()
+        if notify:
+            return
+        while True:
+            raw = proc.stdout.readline()
+            _check(raw, f"MCP 在 {method} 阶段提前退出，请检查核心及依赖。")
+            reply = json.loads(raw)
+            if "method" in reply and "id" not in reply:
+                continue  # Server notifications can precede a reply.
+            result = reply.get("result")
+            _check(reply.get("id") == sequence and reply.get("jsonrpc") == "2.0" and
+                   isinstance(result, dict) and not result.get("isError"), f"MCP {method} 返回异常。")
+            return result
+
+    ext = {"io.modelcontextprotocol/ui": {"mimeTypes": [MIME]}}
+    if antigravity:
+        ext[AUX] = {"entrypoints": ["aux_pane"]}
+    init = request("initialize", dict(protocolVersion="2025-11-25", capabilities={"extensions": ext},
+                                     clientInfo={"name": "rongda-setup", "version": "1"}))
+    _check(init.get("serverInfo", {}).get("name") == "rongda", "MCP 服务名称与荣大不符。")
+    request("notifications/initialized", notify=True)
+    listing = request("tools/list")["tools"]
+    tools = {tool["name"]: tool for tool in listing}
+    report["tools"] = len(tools)
+    _check(len(tools) == len(listing), "MCP 工具列表有重名。")
+    missing = REQUIRED - tools.keys()
+    _check(not missing, "缺少荣大工具：" + "、".join(sorted(missing)))
+    props = tools["list_documents"]["inputSchema"]["properties"]
+    report["directory_filters"] = {"folders_only", "prefix", "include_counts"} <= props.keys()
+    report["panel"] = PANEL in tools
+    panes = [name for name, tool in tools.items()
+             if any(e.get("type") == "aux_pane"
+                    for e in tool.get("_meta", {}).get(AUX, {}).get("entrypoints", []))]
+    if antigravity:
+        _check(panes == [PANEL] and not tools[PANEL]["inputSchema"].get("required"),
+               "Antigravity 需要唯一且支持空参数的荣大侧栏入口。")
+    # Never call open_rongda_panel: it could query cloud projects or launch a browser.
+    help_result = request("tools/call", {"name": "rongda_help", "arguments": {"topic": "route"}})
+    _check(any("list_documents" in c.get("text", "") for c in help_result.get("content", [])),
+           "荣大 MCP 本地帮助缺失或不完整。")
+    resources = {r["uri"]: r for r in request("resources/list")["resources"]}
+    _check({"rongda://help/manual", "rongda://help/user-guide"} <= resources.keys(),
+           "荣大 MCP 缺少本地帮助资源。")
+    inline = tools["list_documents"]["_meta"]["ui"]["resourceUri"]
+    if report["panel"] and not antigravity:
+        _check(tools[PANEL]["_meta"]["ui"]["resourceUri"] == inline, "通用面板没有关联内联资源。")
+    for tool in (["list_documents", PANEL] if antigravity else ["list_documents"]):
+        uri = tools[tool]["_meta"]["ui"]["resourceUri"]
+        _check(uri.startswith("ui://rongda/") and uri in resources and resources[uri]["mimeType"] == MIME,
+               "MCP 卡片未关联有效的本地资源。")
+        content = request("resources/read", {"uri": uri})["contents"][0]
+        text = content["text"]
+        _check(content["mimeType"] == MIME and "ui/initialize" in text, "MCP 卡片模板加载失败。")
+        aux = tool == PANEL
+        _check(('<html data-rongda-pane="aux_pane"' in text) == aux and (not aux or uri != inline),
+               "内联卡片与侧栏资源不匹配。")
+    report["resources"] = len(resources)
+
+
+def _mcp(command, env, scripts, timeout, report, antigravity):
+    # Use the registered stdio entry point. Wait for each response before EOF.
+    with subprocess.Popen([*command, "server.py"], cwd=scripts, env=env, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        expired = threading.Event()
+
+        def cancel():
+            expired.set()
+            proc.kill()
+
+        timer = threading.Timer(timeout, cancel) if timeout else None
+        if timer:
+            timer.start()
+        try:
+            _handshake(proc, report, antigravity)
+            proc.stdin.close()
+            _check(proc.wait() == 0, "MCP 服务未能正常退出。")
+        finally:
+            if timer:
+                timer.cancel()
+                timer.join()
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            if expired.is_set():
+                raise subprocess.TimeoutExpired(command, timeout)
+    report.update(mcp=True, sidebar=antigravity)
+
+
+def probe(root: Path, *, cli_only=False, antigravity=False) -> dict:
+    """Check an installed CLI or full runtime, without any business API calls."""
+    report = dict(ok=False, version="", tools=0, cli=False, mcp=False, sidebar=False)
+    stage = "core"
+    try:
+        root = Path(root).absolute()
+        scripts = root / "scripts"
+        _check((root/"SKILL.md").is_file(), "安装目录缺少 SKILL.md。")
+        header = (root/"SKILL.md").read_text("utf-8-sig").split("---", 2)
+        _check(len(header) == 3 and not header[0] and "name: rongda-cli" in header[1].splitlines(),
+               "安装目录不属于荣大。")
+        match = re.search(r'''(?m)^\s*version:\s*["']?(\d+\.\d+\.\d+)["']?\s*$''', header[1])
+        _check(match, "无法读取荣大核心版本。")
+        report["version"] = match[1]
+        python = _python(root)
+        _check(python.is_file(), "缺少 .venv 内的 Python 解释器。")
+        _check((scripts/"rongda.py").is_file(), "缺少荣大 CLI 入口。")
+        value = os.environ.get("RONGDA_CHECK_TIMEOUT", "30")
+        _check(value.isdecimal() and int(value) <= threading.TIMEOUT_MAX,
+               "RONGDA_CHECK_TIMEOUT 应为系统支持的非负秒数，0 表示不限时。")
+        timeout = int(value) or None
+        env = os.environ.copy()
+        for key in ("PYTHONPATH", "PYTHONHOME", "RONGDA_HOST", "RONGDA_TOKEN"):
+            env.pop(key, None)
+        command = [str(python), "-B", "-X", "utf8"]
+        stage = "cli"
+        _cli(command, env, scripts, timeout)
+        report["cli"] = True
+        if not cli_only:
+            stage = "mcp"
+            _check((scripts/"server.py").is_file(), "缺少 MCP 入口，请安装完整版。")
+            if antigravity:
+                env["RONGDA_HOST"] = "antigravity"
+            _mcp(command, env, scripts, timeout, report, antigravity)
+        report["ok"] = True
+    except ProbeError as exc:
+        report.update(stage=stage, error=str(exc))
+    except subprocess.TimeoutExpired:
+        report.update(stage=stage, error=f"{stage.upper()} 自检超过 {timeout} 秒，可调大 RONGDA_CHECK_TIMEOUT 或设为 0。")
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError, RecursionError):
+        report.update(stage=stage, error=f"{stage.upper()} 无法启动或返回格式不正确，请检查本机依赖与安装文件。")
+    return report

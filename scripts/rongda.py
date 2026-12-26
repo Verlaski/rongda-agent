@@ -32,7 +32,7 @@ def number(value):
     return n
 
 
-INTRO = """荣大智慧云 · rongda-cli 1.5.14
+INTRO = """荣大智慧云 · rongda-cli 1.5.16
 让 Agent 直接接入荣大智慧云，自动下载项目文档、为云端已有文件上传新版本。新版本替换当前版，保留历史记录。明确要求上传时自动检查，通过即提交，遇锁定或版本变化则停止。"""
 
 GUIDE = """登录后可以直接这样说：
@@ -129,12 +129,15 @@ def parser():
     tree.add_argument("project",type=number)
     tree.add_argument("folder",type=number,help="文件夹行 id，0 表示整个项目")
     tree.add_argument("--dest",default="",help="保存到本机绝对目录，默认系统下载目录下的荣大智慧云")
-    ls=cmds.add_parser("list")
+    ls=cmds.add_parser("list",description="列当前目录一层。指定文件夹筛选、前缀或统计后，跨页筛选再分页。")
     ls.add_argument("org",type=number)
     ls.add_argument("project",type=number)
     ls.add_argument("--parent",type=number,default=0)
     ls.add_argument("--detailed",action="store_true",help="显示完整路径和详细字段")
-    ls.add_argument("--keyword",default="")
+    ls.add_argument("--keyword",default="",help="名称包含此字串，忽略大小写。单独使用仅筛当前页")
+    ls.add_argument("--folders-only",action="store_true",help="只列文件夹")
+    ls.add_argument("--prefix",default="",help="名称以此字串开头，最多 256 字符，忽略大小写，不用通配符")
+    ls.add_argument("--include-counts",action="store_true",help="返回全目录筛选前总项数、文件夹数、文件数和筛选后匹配数")
     for name in ("status","versions","download","read","lock","unlock","prepare"):
         t=cmds.add_parser(name)
         t.add_argument("address")
@@ -160,7 +163,7 @@ def parser():
             t.add_argument("--remark",default="",help="操作日志正文，最多 50 字，不加工具前缀")
     ls.add_argument("--page",type=number,default=0)
     ls.add_argument("--size",type=number,default=15)
-    ls.add_argument("--brief", action="store_true",help="只看目录总数及本页数量、锁定统计")
+    ls.add_argument("--brief", action="store_true",help="只看摘要，含本页锁定统计，配合 --include-counts 看全目录分类数")
     choice=cmds.add_parser("decide")
     choice.add_argument("request_id")
     choice.add_argument("decision",choices=["confirm","cancel"])
@@ -226,7 +229,10 @@ def run(args):
         from folder_download import download_folder
         return download_folder(args.org,args.project,args.folder,args.dest)
     if c=="list":
-        result=service.list_documents(args.org,args.project,args.parent,args.page,args.size,args.keyword,args.detailed)
+        result=service.list_documents(
+            args.org,args.project,args.parent,args.page,args.size,args.keyword,args.detailed,
+            folders_only=args.folders_only,prefix=args.prefix,include_counts=args.include_counts,
+        )
         return outlines.summarize(result) if args.brief else result
     if c=="decide":
         return review.finish(args.request_id,args.reply,args.decision)

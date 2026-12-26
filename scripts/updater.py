@@ -19,7 +19,7 @@ LATEST = f"https://api.github.com/repos/{REPO}/releases/latest"
 MODULE_DIR = Path(__file__).resolve().parent
 DEV_ROOT = MODULE_DIR if MODULE_DIR.name != "scripts" else None
 ROOT = DEV_ROOT or MODULE_DIR.parent
-VERSION = "1.5.14"
+VERSION = "1.5.16"
 
 
 def version(text):
@@ -120,6 +120,8 @@ def deploy(root, stage, py):
     try:
         # Replace each file atomically, marking the new version last.
         for source in [*sorted((stage/"scripts").iterdir()),stage/"requirements.txt",stage/"SKILL.md"]:
+            if source.name.startswith("setup_") and source.parent == stage/"scripts":
+                continue  # Registration belongs to the installer, never to a running host's OTA.
             rel=source.relative_to(stage)
             dest=root/rel
             if dest.is_symlink():

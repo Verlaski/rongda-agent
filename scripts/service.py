@@ -12,10 +12,9 @@ import text_reader
 from text_reader import extract as extract  # Compatibility for local version tools.
 from rdapi import API, pick, summary, check, permission, version as label
 from control import address, context, states, resolve, live, lock, parse_address
+from ui_protocol import panel
 
-
-def panel(kind, **data):
-    return dict(view=kind, environment="生产环境", logged_in=True, **data)
+DIRECTORY_PREFIX_LIMIT = 256
 
 
 def list_organizations(*, panel=panel):
@@ -42,17 +41,59 @@ def list_projects(org_id, *, panel=panel):
     return result
 
 
+def _directory_slice(api, epoch, parent, page, size, keyword, folders_only, prefix, include_counts):
+    """Keep the original one-page lookup cheap. Advanced filters paginate after matching."""
+    needle = keyword.casefold()
+    if not (folders_only or prefix or include_counts):
+        items, total = api.listing(parent, page, size)
+        shown = [r for r in items if needle in r["docName"].casefold()]
+        more = (page + 1) * size < int(total) if total is not None else len(items) == size
+        return shown, items, more, dict(total=total)
+
+    start, stop = page * size, (page + 1) * size
+    folded = prefix.casefold()
+    total = folders = files = matched = 0
+    shown = []
+    label_rows = []
+    for batch in locator.directory_pages(api, parent):
+        catalog.check(epoch)
+        if not label_rows:
+            label_rows = batch[:1]
+        total += len(batch)
+        for row in batch:
+            folder = row["docType"] == 1
+            folders += folder
+            files += row["docType"] == 0
+            if folders_only and not folder:
+                continue
+            name = row["docName"].casefold()
+            if not name.startswith(folded) or needle not in name:
+                continue
+            if start <= matched < stop:
+                shown.append(row)
+            matched += 1
+    meta = dict(total=total, matched=matched, folders_only=folders_only,
+                prefix=prefix, include_counts=include_counts)
+    if include_counts:
+        meta["counts"] = dict(total=total, folders=folders, files=files, matched=matched)
+    return shown, shown or label_rows, matched > stop, meta
+
+
 def list_documents(
-    org_id, project_id, parent_id=0, page=0, page_size=15, keyword="", detailed=False, *, panel=panel
+    org_id, project_id, parent_id=0, page=0, page_size=15, keyword="", detailed=False, *,
+    folders_only=False, prefix="", include_counts=False, panel=panel
 ):
-    """交互目录。根目录为 0，第一页为 0。docType 1 文件夹，0 文件。关键词只筛本页。"""
+    """普通查询先分页再筛关键词。启用文件夹、前缀或统计选项时先筛整个当前目录再分页。"""
     check(page >= 0 and 1 <= page_size <= 300, "分页参数错误")
+    check(len(prefix) <= DIRECTORY_PREFIX_LIMIT, f"名称前缀最多 {DIRECTORY_PREFIX_LIMIT} 字符")
     epoch = auth.generation()
     a = API(org_id, project_id)
     try:
-        items, total = a.listing(parent_id, page, page_size)
-        shown = [r for r in items if keyword.casefold() in r["docName"].casefold()]
-        st = states(a, [r["id"] for r in shown if r["docType"] == 0])
+        shown, label_rows, more, meta = _directory_slice(
+            a, epoch, parent_id, page, page_size, keyword, folders_only, prefix, include_counts
+        )
+        ids = [r["id"] for r in shown if r["docType"] == 0]
+        st = states(a, ids) if ids else {}
         data = []
         for r in shown:
             row = (
@@ -68,15 +109,14 @@ def list_documents(
             context(a, parent_id)
             if detailed
             else dict(
-                org_id=org_id, project_id=project_id, folders=[], **catalog.labels(a, epoch, items)
+                org_id=org_id, project_id=project_id, folders=[], **catalog.labels(a, epoch, label_rows)
             )
         )
-        more = (page + 1) * page_size < int(total) if total is not None else len(items) == page_size
         result = panel(
             "files",
             **ctx,
             parent_id=parent_id,
-            total=total,
+            **meta,
             page=page,
             page_size=page_size,
             detailed=detailed,

@@ -1,13 +1,13 @@
 ---
 name: rongda-cli
 metadata:
-  version: "1.5.14"
-description: 荣大智慧云项目文档、rongda:// 地址、检索、历史、下载、蓝锁编辑、排队与上传。
+  version: "1.5.16"
+description: 荣大智慧云项目文档、rongda:// 地址、检索、历史、下载、本地编辑锁、排队与上传。
 ---
 
 # Rongda · MCP 与 CLI
 
-优先用已连接的荣大 MCP。扫码后查 list_all_projects。按任务查 rongda_help("route") 或 tool:工具名。卡片已列明时只报结论和异常。缺 MCP 才走 CLI，不重复执行。
+优先用已连接的荣大 MCP。扫码后查 list_all_projects。目录统计用 include_counts，前缀筛选用 prefix，仅文件夹用 folders_only。按任务查 rongda_help("route") 或 tool:工具名。用户要交互面板时用 open_rongda_panel，返回本机链接就交内置浏览器原样打开，显示选项查 panel。卡片已列明时只报结论和异常。缺 MCP 才走 CLI，不重复执行。
 
 已装包用包内 .venv 的 Python 执行 scripts/rongda.py，命令查 manual 或子命令 --help。
 

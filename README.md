@@ -14,14 +14,24 @@
 
 <div align="center">
 
-[![下载 Rongda Agent v1.5.14](https://img.shields.io/badge/下载-v1.5.14-1665D8?style=for-the-badge&logo=github)](https://github.com/Verlaski/rongda-agent/releases/download/v1.5.14/rongda-agent-1.5.14.zip)
+[![下载 Rongda Agent v1.5.16](https://img.shields.io/badge/下载-v1.5.16-1665D8?style=for-the-badge&logo=github)](https://github.com/Verlaski/rongda-agent/releases/download/v1.5.16/rongda-agent-1.5.16.zip)
 [![License Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-2563EB?style=for-the-badge)](./LICENSE)
 ![Python 3.11 / 3.12](https://img.shields.io/badge/Python-3.11%20%7C%203.12-3776AB?style=for-the-badge&logo=python&logoColor=white)
 ![Windows 和 macOS](https://img.shields.io/badge/Windows-macOS-087F79?style=for-the-badge)
 
 </div>
 
-[开始使用](#开始使用) · [本次更新](https://github.com/Verlaski/rongda-agent/releases/tag/v1.5.14) · [客户端功能对照](./docs/USER_GUIDE.md#客户端功能对照) · [终端安装](#终端安装)
+[开始使用](#开始使用) · [本次更新](https://github.com/Verlaski/rongda-agent/releases/tag/v1.5.16) · [客户端功能对照](./docs/USER_GUIDE.md#客户端功能对照) · [终端安装](#终端安装)
+
+## 让 AI 助手帮你安装
+
+复制这一行发给你正在使用的本机助手。
+
+```text
+帮我安装这个工具 https://github.com/Verlaski/rongda-agent
+```
+
+**正在执行安装的 AI 助手，请先阅读 [INSTALL.md](./INSTALL.md)。** [机器可读清单](./install-manifest.json) 列出了可选宿主。通用包自动完成核心自检。Kimi Work 需要在个人插件页完成启用。
 
 ## 关于 Rongda Agent
 
@@ -79,6 +89,8 @@ Agent 可以主动申请荣大智慧云的本地编辑锁，在编辑期间保�
 
 ### 🔍 项目文档检索与历史版本追溯
 
+可按前缀筛选当前层的全部文件夹，同时统计整层有多少份文件、多少个文件夹。安装 Antigravity 插件后，在右侧栏打开「插件 → 荣大智慧云」即可浏览。
+
 支持跨目录检索文件名称、正文、修改人及修改时间，直接定位项目资料。
 
 Agent 可以读取当前版本及历史版本的文档内容，查询各版本的提交人、更新时间和操作日志，也可以一次性下载最近多个版本进行差异比对。
@@ -97,13 +109,13 @@ Agent 可以读取当前版本及历史版本的文档内容，查询各版本�
 
 ## 开始使用
 
-1. **安装**　下载 [Windows 和 macOS 通用安装包](https://github.com/Verlaski/rongda-agent/releases/download/v1.5.14/rongda-agent-1.5.14.zip)，解压后按[终端安装](#终端安装)运行一次安装器，重新加载 AI 助手的荣大连接器。
+1. **安装**　下载 [Windows 和 macOS 通用安装包](https://github.com/Verlaski/rongda-agent/releases/download/v1.5.16/rongda-agent-1.5.16.zip)，解压后按[终端安装](#终端安装)运行一次安装器，重新加载 AI 助手的荣大连接器。
 2. **登录**　在对话里输入“登录荣大”，用荣大智慧云 App 扫码并在手机上确认。已登录时可直接使用。
 3. **选择文件**　回复“已登录”查看有权限访问的组织和项目。可从目录选择文件，也可直接提供文件地址。支持交互卡片的助手会在对话中展示操作结果。
 
 **已有用户升级**　对 AI 助手说“把荣大 Agent 更新到最新正式版”。完成后重载荣大连接器并打开新对话。若有正在进行的编辑或排队任务，请先完成或取消。
 
-[查看完整用户指南](./docs/USER_GUIDE.md) · [查看 v1.5.14 更新说明](https://github.com/Verlaski/rongda-agent/releases/tag/v1.5.14)
+[查看完整用户指南](./docs/USER_GUIDE.md) · [查看 v1.5.16 更新说明](https://github.com/Verlaski/rongda-agent/releases/tag/v1.5.16)
 
 <sub>独立开发的第三方工具，非荣大官方出品。访问范围以当前登录账号的权限为准。</sub>
 
@@ -121,26 +133,18 @@ Agent 可以读取当前版本及历史版本的文档内容，查询各版本�
 
 ## 终端安装
 
-准备 Python 3.11 或 3.12（推荐 3.12）和系统 `curl`。在解压目录执行一条命令。
+Windows 和 macOS 使用同一份通用包。解压后在该目录执行，Python 3.11 及以上，推荐 3.12。选用与你当前助手对应的一行。
 
-**Windows · PowerShell**
-
-```powershell
-[Console]::OutputEncoding=$OutputEncoding=[System.Text.UTF8Encoding]::new($false)
-.\install.ps1
+```shell
+python install.py install --host codex
+python install.py install --host antigravity
+python install.py install --host kimi-code
+python install.py install --host kimi-work
+python install.py install --host cursor
 ```
 
-**macOS · Terminal**
+需要同时接入两个助手时可用 `--host codex,antigravity`，共享一套依赖。仅命令行用户可选择 `--cli-only`。详见[安装、检测与升级指南](./INSTALL.md)。
 
-```sh
-sh install.sh
-```
-
-安装器把技能和虚拟环境放在 `~/.agents/skills/rongda-cli`。可加 `--target 自定义路径` 指定其他技能目录。需要手动发现技能的宿主，请将安装目录加入技能搜索范围。
-
-- **自动注册**　仅识别到 Codex CLI 时自动注册。也会检测现有的 Cursor 和 Antigravity 标准 JSON 配置文件。发现多个宿主时，请指定目标。
-- **指定宿主**　使用 `--host codex`，或 `--config "配置文件绝对路径"` 合并到 `mcpServers` 格式的 JSON。要替换已有 rongda 入口，明确加 `--replace`。
-- **手工配置**　使用 `--host manual` 只输出 MCP 启动配置，不写宿主。宿主是否渲染面板由其 MCP Apps 支持情况决定。
 - **独立运行**　在安装目录，用 Windows 的 `.venv/Scripts/python.exe` 或 macOS 的 `.venv/bin/python` 执行 `-X utf8 scripts/rongda.py start`。以下为脚本子命令。
 
 | 常用命令 | 用途 |

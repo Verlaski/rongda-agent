@@ -1,0 +1,29 @@
+{
+  "schema": 1,
+  "version": "1.5.16",
+  "repository": "https://github.com/Verlaski/rongda-agent",
+  "release": {
+    "full": "rongda-agent-1.5.16.zip",
+    "cli": "rongda-cli-lite-1.5.16.zip"
+  },
+  "python_min": "3.11",
+  "platforms": ["win32", "darwin"],
+  "entry": "install.py",
+  "shared_root": "~/.agents/skills/rongda-cli",
+  "actions": ["detect", "plan", "install", "doctor", "manifest"],
+  "selection": "explicit_host_then_current_host_then_unique_candidate",
+  "ambiguous": "needs_selection",
+  "hosts": {
+    "codex":       {"name": "Codex", "adapter": "codex-cli", "ui": "native"},
+    "antigravity": {"name": "Antigravity", "adapter": "plugin", "ui": "aux_pane", "server": "rongda_agent"},
+    "kimi-code":   {"name": "Kimi Code", "adapter": "json", "ui": "browser"},
+    "kimi-work":   {"name": "Kimi Work", "adapter": "personal-plugin", "ui": "widget", "platforms": ["win32"], "requires": ["node.exe"]},
+    "cursor":      {"name": "Cursor", "adapter": "json", "ui": "auto"},
+    "generic":     {"name": "通用 MCP", "adapter": "manual-or-json", "ui": "auto"},
+    "cli":         {"name": "仅命令行", "adapter": "none", "ui": "none"}
+  },
+  "profiles": {
+    "full": ["core", "cli", "skill", "mcp", "panel"],
+    "cli": ["core", "cli", "skill"]
+  }
+}

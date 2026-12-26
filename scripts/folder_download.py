@@ -5,6 +5,7 @@ import unicodedata
 
 import auth
 import platform_store as store
+from locator import directory_pages as pages
 from rdapi import API, check, permission
 
 
@@ -13,33 +14,6 @@ def component(name):
           and not any(c in '<>:"/\\|?*' or ord(c) < 32 for c in name)
           and not PureWindowsPath(name).is_reserved(), '名称无法安全保存到本机')
     return name
-
-
-def pages(api, parent):
-    page, seen, expected = 0, set(), None
-    while True:
-        try:
-            batch, total = api.listing(parent, page, 300)
-        except ValueError as exc:
-            if str(exc).strip() != '/doc/project/query 返回 -504 查询结果为空':
-                raise
-            batch, total = [], None
-        if total is not None:
-            check(expected is None or expected == int(total), '目录在下载期间发生变化')
-            expected = int(total)
-        for item in batch:
-            key = int(item['id'])
-            check(key > 0 and key not in seen, '分页出现重复项，请刷新目录')
-            seen.add(key)
-        yield batch
-        if expected is not None:
-            check(len(seen) <= expected, '目录条目数发生变化')
-            if len(seen) == expected:
-                return
-            check(batch, '目录分页不完整')
-        elif len(batch) < 300:
-            return
-        page += 1
 
 
 def download_folder(org_id, project_id, folder_id, destination=''):

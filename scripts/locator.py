@@ -7,6 +7,34 @@ FILE_GET = "/doc/project/get"
 EMPTY = " 返回 -504 查询结果为空"
 
 
+def directory_pages(api, parent):
+    """Read direct children once. Never report a partial or shifting directory as complete."""
+    page, seen, expected = 0, set(), None
+    while True:
+        try:
+            batch, total = api.listing(parent, page, 300)
+        except ValueError as exc:
+            if str(exc).strip() != "/doc/project/query" + EMPTY:
+                raise
+            batch, total = [], None
+        if total is not None:
+            check(expected is None or expected == int(total), "目录在读取期间发生变化，请刷新")
+            expected = int(total)
+        for item in batch:
+            key = int(item["id"])
+            check(key > 0 and key not in seen, "分页出现重复项，请刷新目录")
+            seen.add(key)
+        yield batch
+        if expected is not None:
+            check(len(seen) <= expected, "目录条目数发生变化")
+            if len(seen) == expected:
+                return
+            check(batch, "目录分页不完整")
+        elif len(batch) < 300:
+            return
+        page += 1
+
+
 def project_pages(post, *, verify=None):
     """The project catalogue and clients that verify writes use the same pager."""
     page, size = 0, 300
