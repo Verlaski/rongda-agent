@@ -1,16 +1,23 @@
 """Native MCP Apps transport. Resolve presentation per request, never per account."""
+from contextlib import closing
 from copy import deepcopy
 from functools import lru_cache
 import json
 from pathlib import Path
+import sqlite3
+from typing import Annotated
+from uuid import uuid4
 
 from mcp.server.fastmcp import FastMCP
-from mcp.types import CallToolResult, TextContent
+from mcp.server.fastmcp.exceptions import ToolError
+from mcp.types import CallToolResult, TextContent, ToolAnnotations
+from pydantic import Field, StrictBool
 
 import outlines
+from platform_store import state_dir
 from ui_protocol import Surface
 
-URI = "ui://rongda/documents-v20.html"
+URI = "ui://rongda/documents-v21.html"
 PANE_URI = "ui://rongda/panel-v20.html"
 MIME = "text/html;profile=mcp-app"
 OPEN_PANEL = "open_rongda_panel"
@@ -38,6 +45,33 @@ def register_views(app):
     for uri, name, render in ((URI, "荣大智慧云 · 项目文档", lambda: html()),
                               (PANE_URI, "荣大智慧云 · 侧栏", lambda: html(pane=True))):
         app.resource(uri, name=name, mime_type=MIME, meta={"ui": {"prefersBorder": uri == URI}})(render)
+    app.tool(
+        meta={"ui": {"visibility": ["app"]}},
+        annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True, openWorldHint=False),
+    )(rongda_card_state)
+
+
+def rongda_card_state(
+    card_id: Annotated[str, Field(pattern=r"^[0-9a-f]{32}$", description="本次内联卡片的随机编号。")],
+    expanded: Annotated[StrictBool | None, Field(description="展开或收起。省略则只读取。")] = None,
+) -> dict[str, bool]:
+    """仅供内联卡片保存显示状态，不查询或修改荣大数据。"""
+    # A fresh card never writes. Keep only opaque IDs of explicitly expanded
+    # cards, across sandbox rebuilds, windows and stdio server restarts.
+    path = state_dir() / "expanded-cards.sqlite3"
+    if expanded is not True and not path.is_file():
+        return {"expanded": False}
+    if expanded is True:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("CREATE TABLE IF NOT EXISTS expanded (id TEXT PRIMARY KEY) WITHOUT ROWID")
+        if expanded is None:
+            expanded = db.execute("SELECT 1 FROM expanded WHERE id=?", (card_id,)).fetchone() is not None
+        elif expanded:
+            db.execute("INSERT OR IGNORE INTO expanded VALUES (?)", (card_id,))
+        else:
+            db.execute("DELETE FROM expanded WHERE id=?", (card_id,))
+    return {"expanded": expanded}
 
 
 def present(result, brief, project=outlines.summarize):
@@ -64,9 +98,31 @@ def view_data(result):
 
 
 class RongdaServer(FastMCP):
-    def __init__(self, *args, adapters=(), **kwargs):
+    def __init__(self, *args, adapters=(), argument_hints=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.adapters = tuple(adapters)
+        self.argument_hints = argument_hints or {}
+
+    async def call_tool(self, name, arguments):
+        # FastMCP otherwise discards unknown arguments, potentially broadening a query.
+        for field, hint in self.argument_hints.get(name, {}).items():
+            if field in (arguments or {}):
+                raise ToolError(hint)
+        result = await super().call_tool(name, arguments)
+        tool = self._tool_manager.get_tool(name)
+        if not tool or not (tool.meta or {}).get("ui", {}).get("resourceUri") or not self.surface().native:
+            return result
+        data = view_data(result)
+        if not isinstance(data, dict) or data.get("placement") == "aux_pane" or data.get("view") == "browser":
+            return result
+        # An invocation, not a file, tool name or content hash, identifies the
+        # original inline result. Only the UI receives this additional metadata.
+        if isinstance(result, tuple):
+            result = CallToolResult(content=result[0], structuredContent=result[1])
+        if isinstance(result, CallToolResult):
+            meta = {**(result.meta or {}), "rongda_card_id": uuid4().hex}
+            return result.model_copy(update={"meta": meta})
+        return result
 
     def _sidebar(self, groups):
         return next((a for a in self.adapters if a.supports_sidebar(groups)), None)
@@ -97,6 +153,8 @@ class RongdaServer(FastMCP):
 
     async def list_tools(self):
         tools = await super().list_tools()
+        if not self.surface().native:
+            tools = [t for t in tools if t.name != "rongda_card_state"]
         sidebar = self._sidebar(self.extensions())
         for tool in tools:
             if sidebar and tool.name == OPEN_PANEL:

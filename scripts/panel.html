@@ -46,6 +46,16 @@ body.live main{margin:12px auto}
 .live .searchbar input{max-width:100%;flex:1}
 @media(max-width:800px){body.live main{margin:0}.live .grid{grid-template-columns:repeat(auto-fit,minmax(min(200px,100%),1fr))}.live header{flex-wrap:wrap}}
 #fold{white-space:nowrap;color:var(--blue);background:#edf4ff;display:inline-flex;align-items:center;gap:6px}
+#fold:is(:hover,:focus-visible){box-shadow:inset 0 0 0 1px currentColor}
+#fold:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+button:enabled:active{box-shadow:inset 0 0 0 60px #1b64c922;filter:brightness(.9)}
+:root[data-theme=dark] button:enabled:active{box-shadow:inset 0 0 0 60px #abd6ff32;filter:brightness(1.15)}
+button.refresh[aria-busy=true]{opacity:1;color:var(--blue);background:#2874e216;cursor:progress;white-space:nowrap}
+@media(prefers-reduced-motion:no-preference){
+ button{transition:transform .1s,filter .1s}
+ button:enabled:active{transform:translateY(1px)}
+ #fold:enabled:active{transform:translateY(1px) scale(.96)}
+}
 #fold[hidden],#digest:empty,body:not(.compact) #digest{display:none}
 #fold:after{content:'';width:6px;height:6px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:translateY(2px) rotate(225deg)}
 #fold[aria-expanded=false]:after{transform:translateY(-2px) rotate(45deg)}
@@ -225,7 +235,7 @@ async function liveRequest(name,args={}){
  return d
 }
 if(embed)document.body.classList.add('embed')
-let seq=0,calls=new Map(),current,rev=0,orgNames={},qrRev=0
+let seq=0,calls=new Map(),current,rev=0,orgNames={},qrRev=0,waitingForScan=false
 function send(method,params,id){parent.postMessage({jsonrpc:'2.0',method,params,...(id?{id}:{})},'*')}
 function rpc(method,params){return new Promise((resolve,reject)=>{let id=++seq;calls.set(id,{resolve,reject});send(method,params,id)})}
 function unpack(result){
@@ -249,6 +259,20 @@ async function request(name,args={}){
 }
 function el(tag,text,cls){const e=document.createElement(tag);if(text!=null)e.textContent=text;if(cls)e.className=cls;return e}
 function btn(t,f,c){let b=el('button',t,c);b.onclick=f;return b}
+function refreshing(b,busy){
+ b.disabled=busy
+ b.setAttribute('aria-busy',String(busy))
+ b.textContent=busy?'刷新中…':b.dataset.label
+}
+function refreshButton(label,action){
+ const b=btn(label,async()=>{
+  if(b.disabled)return
+  refreshing(b,true)
+  try{await action()}finally{refreshing(b,false)}
+ },'refresh')
+ b.dataset.label=label
+ return b
+}
 function spacer(){return el('span','','sp')}
 function error(e){alertBox.textContent=e.message||String(e);if(/未登录|请先运行 login|登录状态已失效|登录过期/.test(alertBox.textContent))logged(false)}
 function logged(ok,user){
@@ -391,7 +415,7 @@ function directoryTools(d){
  const title=el('div',null,'line directoryTitle'),input=el('input')
  input.placeholder='筛选本页文件';input.type='search';input.setAttribute('aria-label',input.placeholder)
  title.append(el('h2',d.folders?.at(-1)?.name||(d.parent_id?'目录 #'+d.parent_id:d.project||'项目 #'+d.project_id)),
-   el('small',d.total==null?'':'共 '+d.total+' 项'),spacer(),btn('刷新',()=>folder(d,d.parent_id,d.page)))
+   el('small',d.total==null?'':'共 '+d.total+' 项'),spacer(),refreshButton('刷新',()=>folder(d,d.parent_id,d.page)))
  const tools=el('div',null,'directoryTools'),options=el('div',null,'directoryFilter')
  const prefix=el('input'),only=el('input'),label=el('label')
  prefix.type='search';prefix.placeholder='名称前缀';prefix.maxLength=256;prefix.value=d.prefix||''
@@ -468,7 +492,7 @@ function overview(d){
  const head=el('div',null,'catalogHead'),filter=el('input'),list=el('div',null,'scroll')
  filter.placeholder='搜索组织或项目';filter.setAttribute('aria-label',filter.placeholder)
  const count=el('small')
- head.append(el('h2','全部项目'),spacer(),filter,btn('刷新',()=>go('list_all_projects',{refresh:true})))
+ head.append(el('h2','全部项目'),spacer(),filter,refreshButton('刷新',()=>go('list_all_projects',{refresh:true})))
  box.append(head,list)
  if(!d.projects_complete)box.insertBefore(el('p',d.failed_org_ids.length+' 个组织查询失败，合计仅含已查到的项目。'),list)
  foot.append(count,spacer(),btn('按组织浏览',orgs))
@@ -521,7 +545,7 @@ function queueView(d){
  if(d.status==='waiting')box.append(el('p',d.mode==='edit'?'可先预改副本，正式接手后按最新版本迁移。可改为只改不传、只提醒、本人占位或调整等待时长。':'可在等待期间调整模式、时长或取消。','hint'))
  if(d.message||d.warning)box.append(el('p',d.warning||d.message,'hint'))
  if(live||sidebar){
-  foot.append(el('small','接手或取消排队请回到原对话。'),btn('刷新进度',()=>go('list_edit_jobs',{job_id:d.job_id})))
+  foot.append(el('small','接手或取消排队请回到原对话。'),refreshButton('刷新进度',()=>go('list_edit_jobs',{job_id:d.job_id})))
   return
  }
  const tip=el('small',d.monitor?'对话提醒取决于宿主支持及卡片是否仍在运行。':'请以最近查询结果为准。','hint')
@@ -553,6 +577,7 @@ function queueView(d){
 
 
 function render(d){
+ waitingForScan=false
  placement(d)
  if(['orgs','projects','account','login'].includes(d.view)){trail=[];lastHistory=null}
  if(d.view==='versions')lastHistory={key:directoryKey(d)+'/'+d.file_id,page:d.page,page_size:d.page_size}
@@ -595,7 +620,12 @@ function render(d){
   foot.append(d.draft_only?'只改不传，完成后放弃编辑释放锁，保留本地稿。':d.status==='handed_off'?'请在荣大客户端本地编辑，关闭后核实已解锁。':d.status==='ready'?'保存并关闭后可提交，放弃编辑会保留本地稿。':'本地副本保留在本机。')
   return
  }
- if(d.view==='login'){if(live)$('auth').disabled=true;return qr()}
+ if(d.view==='login'){
+  if(live)$('auth').disabled=true
+  if(!folded)return qr()
+  waitingForScan=true
+  return
+ }
  if(d.view==='account'){
   orgNames={}
   if(!d.logged_in){
@@ -714,7 +744,9 @@ async function qr(){
  const id=++qrRev;rev++;document.body.classList.remove('busy');box.replaceChildren();foot.replaceChildren();alertBox.textContent=''
  let area=el('section'),img=el('img'),msg=el('p','正在生成二维码…');area.id='qr';area.append(el('h2','使用荣大智慧云 App 扫码'),img,msg);box.append(area)
  if(!live)foot.append(btn('返回组织',orgs),spacer())
- foot.append(btn('刷新二维码',qr))
+ const refresh=refreshButton('刷新二维码',qr)
+ foot.append(refresh)
+ refreshing(refresh,true)
  function success(){
   if(live){
    logged(true)
@@ -728,7 +760,7 @@ async function qr(){
   foot.replaceChildren(btn('查看全部项目',()=>go('list_all_projects'),'primary'))
  }
  try{
-  const q=await request('qr_session')
+  const q=await request('qr_session').finally(()=>refreshing(refresh,false))
   if(qrRev!==id)return
   if(q.status===2)return success()
   if(!q.image||!q.ticket)throw Error('未收到二维码，请刷新')
@@ -768,7 +800,7 @@ function summarize(d){
  return [part,(!part||d.view!=='files')&&label[d.view],action||((count!=null)?count+' 项':'')].filter(Boolean).join(' · ')||'项目文档'
 }
 function resize(force=false){
- if(!embed||sidebar||!current)return
+ if(!embed||sidebar||(!current&&!digest.textContent))return
  const height=Math.ceil(main.getBoundingClientRect().height)+2
  if(!force&&height===lastHeight)return
  lastHeight=height
@@ -776,6 +808,7 @@ function resize(force=false){
  else if(typeof window.openai?.notifyIntrinsicHeight==='function')window.openai.notifyIntrinsicHeight(height)
 }
 function foldPanel(value){
+ if(value===folded)return
  folded=value
  if(value)savedScroll=[box,...box.querySelectorAll('.scroll,.card p')].map(x=>[x,x.scrollTop])
  document.body.classList.toggle('compact',value)
@@ -784,12 +817,85 @@ function foldPanel(value){
  if(!value){
   for(const [e,y] of savedScroll)if(e.isConnected)e.scrollTop=y
   savedScroll=[]
+  if(waitingForScan){waitingForScan=false;qr()}
  }
  resize(true)
  requestAnimationFrame(()=>resize())
 }
 fold.hidden=!embed||sidebar
-fold.onclick=()=>foldPanel(!folded)
+if(!fold.hidden)foldPanel(true)
+// The outer tool result owns the card. Navigating inside it, receiving a
+// repeated result or re-rendering the host must not reset the user's choice.
+let hostContext={},hostCapabilities={},cardId,foldRevision=0,edited=false,saveChain=Promise.resolve()
+const storageKey=id=>'rongda.inline.'+id
+function cacheFold(id,expanded){
+ if(id)try{sessionStorage.setItem(storageKey(id),expanded?'1':'0')}catch{}
+}
+async function serverFold(id,expanded){
+ const args={card_id:id.slice(3)}
+ if(expanded!==undefined)args.expanded=expanded
+ const reply=await rpc('tools/call',{name:'rongda_card_state',arguments:args})
+ if(reply.isError)return
+ const state=reply.structuredContent??reply.structured_content??JSON.parse(reply.content[0].text)
+ return state.expanded
+}
+function saveFold(){
+ const id=cardId,expanded=!folded
+ edited=true
+ ++foldRevision
+ if(id===undefined)return
+ cacheFold(id,expanded)
+ // Some sandboxed hosts expose neither browser storage nor a writable
+ // per-view state API. Serialize writes to keep rapid clicks in order.
+ const save=async()=>{
+  const rongdaFold={id,expanded}
+  if(connected&&hostCapabilities.viewState&&!hostCapabilities.viewState.readOnly){
+   try{await rpc('ui/set-view-state',{state:{...hostContext.viewState,rongdaFold}});return}catch{}
+  }
+  if(id.startsWith('rd:')&&connected)return serverFold(id,expanded)
+  if(typeof window.openai?.setWidgetState==='function')
+   return window.openai.setWidgetState({...window.openai.widgetState,rongdaFold})
+ }
+ saveChain=saveChain.then(save).catch(()=>{})
+}
+function cardKey(payload,meta){
+ // Never use the file, user, result text, tool name or arguments as a key.
+ const issued=meta?.rongda_card_id
+ const hostId=payload?.toolCallId??meta?.toolCallId??hostContext.toolInfo?.id??window.openai?.toolCallId
+ if(typeof issued==='string'&&/^[a-f0-9]{32}$/.test(issued))return 'rd:'+issued
+ return ((typeof hostId==='string'&&hostId)||Number.isSafeInteger(hostId))?'host:'+hostId:''
+}
+function initFold(id,reconnect=false){
+ if(reconnect){
+  if(cardId===undefined||sidebar)return
+  id=cardId||cardKey({},null)
+ }else{
+  if(id===cardId||(!id&&cardId))return
+  if(cardId!==undefined)edited=false
+ }
+ cardId=id
+ if(edited){saveFold();return}
+ const revision=++foldRevision
+ if(id){
+  try{
+   const cached=sessionStorage.getItem(storageKey(id))
+   if(cached!==null)return foldPanel(cached!=='1')
+  }catch{}
+ }
+ const widget=hostContext.viewState?.rongdaFold??window.openai?.widgetState?.rongdaFold
+ if(widget?.id===id&&typeof widget.expanded==='boolean'&&!(id.startsWith('rd:')&&hostCapabilities.viewState?.readOnly))
+  return foldPanel(!widget.expanded)
+ foldPanel(true)
+ if(id.startsWith('rd:')&&connected){
+  // A slow read from a previous invocation must never win over a click.
+  saveChain.then(()=>serverFold(id)).then(value=>{
+   if(revision!==foldRevision||sidebar||typeof value!=='boolean')return
+   cacheFold(id,value)
+   foldPanel(!value)
+  }).catch(()=>{})
+ }
+}
+fold.onclick=()=>{foldPanel(!folded);saveFold()}
 function placement(d){
  if(!embed)return
  if(d.placement==='aux_pane'&&!sidebar){
@@ -806,12 +912,18 @@ if(embed){
   if(!value||['light','dark'].includes(value))document.documentElement.dataset.theme=value||(matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light')
  }
  theme(window.openai?.theme)
- function display(payload){
-  try{let data=unpack(payload);if(data.view){trail=[];lastHistory=null;render(data);resize()}}
-  catch(e){error(e);box.replaceChildren(btn('查看组织',orgs))}
+ function display(payload,meta=payload?._meta??payload?.meta){
+  try{
+   const data=unpack(payload)
+   if(!data.view)return
+   waitingForScan=false
+   if(!sidebar&&data.placement!=='aux_pane')initFold(cardKey(payload,meta))
+   trail=[];lastHistory=null;render(data);resize(true)
+  }catch(e){digest.textContent='加载失败，展开查看';error(e);box.replaceChildren(btn('查看组织',orgs));resize(true)}
  }
  function legacy(){
-  if(!current&&window.openai?.toolOutput)display(window.openai.toolResponseMetadata?.rongda_view||window.openai.toolOutput)
+  const meta=window.openai?.toolResponseMetadata
+  if(!current&&window.openai?.toolOutput)display(meta?.rongda_view||window.openai.toolOutput,meta)
  }
  function connect(){
   alertBox.replaceChildren()
@@ -820,14 +932,20 @@ if(embed){
   },5000)
   rpc('ui/initialize',{appInfo:info,clientInfo:info,appCapabilities:{availableDisplayModes:['inline']},protocolVersion:'2026-01-26'})
    .then(result=>{
-    theme(result?.hostContext?.theme)
-    clearTimeout(timer);connected=true;send('ui/notifications/initialized',{});resize(true)
+    hostContext=result?.hostContext||{};hostCapabilities=result?.hostCapabilities||{}
+    theme(hostContext.theme)
+    clearTimeout(timer);connected=true;send('ui/notifications/initialized',{})
+    // Some bridges deliver the result before acknowledging initialization.
+    initFold(null,true);resize(true)
     if(!current)box.replaceChildren(el('p','等待工具结果…'),btn('查看组织',orgs))
    }).catch(e=>{clearTimeout(timer);if(!current){error(e);box.replaceChildren(btn('重试连接',connect))}})
  }
  window.addEventListener('openai:set_globals',e=>{
   if(e.detail?.globals?.theme)theme(e.detail.globals.theme)
-  if(!connected&&e.detail?.globals?.toolOutput)display(e.detail.globals.toolOutput)
+  if(!connected&&e.detail?.globals?.toolOutput){
+   const meta=e.detail.globals.toolResponseMetadata||window.openai?.toolResponseMetadata
+   display(meta?.rongda_view||e.detail.globals.toolOutput,meta)
+  }
  })
  window.addEventListener('message',e=>{if(e.source!==parent||!e.data)return
  let {id,result,error:err,method,params}=e.data

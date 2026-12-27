@@ -31,12 +31,12 @@
 | --- | --- |
 | 跨目录找文件 | `search O P [名称] [--content 正文词] [--kind 类型] [--parent ID] [--since 日期] [--until 日期] [--editor 修改人] [--count]`。至少一个筛选条件，计数用 `--count`。 |
 | 查看一层或目录树 | `list O P [--parent ID] [--keyword 关键词] [--folders-only] [--prefix 前缀] [--include-counts] [--page 0] [--size 15] [--detailed] [--brief]` 默认精简，需完整路径和人员字段时加 `--detailed`。看结构用 `tree O P [--parent ID] [--depth 1]`。 |
-| 核对属性、位置 | `stat O P ID`、`locate O P ID`。 |
+| 核对属性、位置 | `stat 地址`、`locate 地址`。也可以用 `stat O P ID`、`locate O P ID` 查文件或文件夹。 |
 | 查独立底稿目录 | `paper O P [--parent 底稿目录ID]`。 |
-| 查操作、备注、分享记录 | `activity O P ID`、`notes O P ID`、`shares O P ID`。查询分享记录不会创建链接。 |
+| 查操作、备注、分享记录 | `activity 地址`、`notes 地址`、`shares 地址`。也支持原有的 `O P ID` 三个编号。查询分享记录不会创建链接。 |
 | 查收藏或已删除条目 | `favorites O P`、`recycle O P [--keyword 名称]`。收藏按页筛项目，空页也看下一页。 |
 
-检索类型可选 `word/excel/ppt/pdf/txt/image`。日期用北京时间 `YYYY-MM-DD`，含截止日。修改人按姓名片段或编号在本机筛选，`unresolved_editors` 非零时注明未解析人数。正文检索依赖索引，未命中不能断言原文不存在。
+跨目录搜索文件名时将名称放在项目编号后，正文用 `--content`。`list --keyword` 只筛当前目录。检索类型可选 `word/excel/ppt/pdf/txt/image`。日期用北京时间 `YYYY-MM-DD`，含截止日。修改人按姓名片段或编号在本机筛选，`unresolved_editors` 非零时注明未解析人数。正文检索依赖索引，未命中不能断言原文不存在。
 
 `search`、`paper` 从第 0 页开始，操作、备注、分享、收藏和回收记录从第 1 页开始，均支持 `--page` 和 `--size`（默认 30，最多 100）。用户要全部结果时按 `next_page` 翻完，受阻时注明已查范围。
 

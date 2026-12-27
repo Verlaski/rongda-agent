@@ -3,6 +3,11 @@
 from doc_contract import ACTIONS, TYPES
 
 RECORDS = ("activity", "notes", "shares", "recycle", "favorites")
+FILE_QUERIES = ("stat", "locate", "activity", "notes", "shares")
+
+
+def _org_or_address(value):
+    return value if value.startswith("rongda://") else int(value)
 
 
 def scope(cmd):
@@ -23,7 +28,13 @@ def register(commands):
             if op in ACTIONS
             else "只读查询。",
         )
-        scope(cmd)
+        if op in FILE_QUERIES:
+            cmd.add_argument("org", type=_org_or_address, metavar="ORG或地址",
+                             help="完整 rongda:// 文件地址，或依次传组织、项目和目录行三个编号")
+            cmd.add_argument("project", nargs="?", type=int, help="项目 ID")
+            cmd.add_argument("entry", nargs="?", type=int, help="目录行 ID")
+        else:
+            scope(cmd)
         if op == "upload":
             cmd.add_argument("--submit",action="store_true",help="自动预检通过即上传")
             cmd.add_argument("--remark",default="",help="文件版本操作日志正文，最多 50 字，目录上传共用")
@@ -52,7 +63,7 @@ def register(commands):
             paging(cmd, 1)
         if op == "recycle":
             cmd.add_argument("--keyword", default="")
-        if op not in (
+        if op not in FILE_QUERIES and op not in (
             "tree",
             "search",
             "paper",
@@ -122,7 +133,19 @@ def run(a):
     if op == "decide-action":
         return changes.decide(a.request_id, a.decision, a.reply, channel="cli")
     org, pid = a.org, a.project
+    if op in FILE_QUERIES:
+        url = None
+        if isinstance(org, str):
+            check(pid is None and a.entry is None, "传文件地址时无需再传其他编号")
+            url, org = org, None
+        else:
+            check(pid and a.entry, "请传完整文件地址或组织、项目、目录行三个编号")
+        if op in ("stat", "locate"):
+            return docs.details(org, pid, a.entry, address=url)
+        return docs.records(org, pid, op, a.entry, a.page, a.size, address=url)
     if op == "search":
+        check(any((a.name.strip(),a.content.strip(),a.kind,a.since,a.until,a.editor.strip())),
+              "至少指定一个检索条件。文件名放在项目编号后，正文用 --content，也可用 --kind、--editor、--since、--until。")
         return docs.search(
             org,
             pid,
@@ -140,8 +163,6 @@ def run(a):
         )
     if op == "tree":
         return docs.tree(org, pid, a.parent, a.depth)
-    if op in ("stat", "locate"):
-        return docs.details(org, pid, a.entry)
     if op == "paper":
         return docs.papers(org, pid, a.parent, a.page, a.size)
     if op in RECORDS:

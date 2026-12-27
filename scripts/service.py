@@ -184,14 +184,15 @@ def _versions(target, page, page_size, panel):
         )
 
 
-def list_versions(org_id, project_id, parent_id, file_id, page=1, page_size=50, *, panel=panel):
+def list_versions(org_id=None, project_id=None, parent_id=None, file_id=None, page=1, page_size=50, *, address=None, panel=panel):
     """查询文件版本历史，页码从 1 开始。file_id 使用列表 id。"""
-    return _versions((org_id, project_id, parent_id, file_id, None, None), page, page_size, panel)
+    target = locator.file_target(org_id, project_id, parent_id, file_id, address)
+    return _versions(target, page, page_size, panel)
 
 
 def list_versions_address(file_address, page=1, page_size=50, *, panel=panel):
     """CLI 可直接传入地址，仅定位一次，允许查询旧地址的最新历史。"""
-    return _versions(parse_address(file_address), page, page_size, panel)
+    return list_versions(address=file_address, page=page, page_size=page_size, panel=panel)
 
 
 def file_status(file_address, *, panel=panel):
@@ -210,10 +211,12 @@ def file_status(file_address, *, panel=panel):
         )
 
 
-def download_file(org_id, project_id, parent_id, file_id, destination="", expected_version=""):
+def download_file(org_id=None, project_id=None, parent_id=None, file_id=None, destination="", expected_version="", *, address=None):
     """直接下载，无需询问。默认保存到下载目录下的荣大智慧云。指定目录不覆盖已有文件。"""
-    target = org_id, project_id, parent_id, file_id, None, None
-    with _opened(target, lookup=_download_target) as (a, r, _):
+    target = locator.file_target(org_id, project_id, parent_id, file_id, address)
+    if address is not None and expected_version:
+        check(expected_version == target[5], "expected_version 与 address 的版本不一致")
+    with _opened(target, lookup=_download_target, strict=address is not None) as (a, r, _):
         check(not expected_version or expected_version == label(r), "版本已变化，请刷新")
         return save_current(a, r, destination)
 
@@ -247,8 +250,7 @@ def download_address(file_address, destination="", recent=0, versions=None):
         from control import download_history
 
         return download_history(file_address, destination, recent, versions)
-    with _opened(parse_address(file_address), lookup=_download_target, strict=True) as (a, r, _):
-        return save_current(a, r, destination)
+    return download_file(address=file_address, destination=destination)
 
 
 def lock_file(file_address, *, panel=panel):
@@ -327,7 +329,7 @@ def _read(target, wanted, offset, limit, read_id, keyword, *, cli=False):
 
         excerpts.validate(keyword, offset, limit)
     org, project, parent, fid = target[:4]
-    with _opened(target, lookup=locator.read_revision, strict=cli and not wanted) as (a, row, epoch):
+    with _opened(target, lookup=locator.read_revision, strict=target[5] is not None and not wanted) as (a, row, epoch):
         history = _history(a, row, wanted) if wanted else None
         binding = _binding(a, epoch, target, row, history, wanted, keyword)
         key, window = ("", None) if cli else read_session.cache.find(binding, read_id, offset, limit)
@@ -395,11 +397,10 @@ def _read(target, wanted, offset, limit, read_id, keyword, *, cli=False):
         return result
 
 
-def read_document(org_id, project_id, parent_id, file_id, offset=0, limit=8000, read_id="", keyword=""):
+def read_document(org_id=None, project_id=None, parent_id=None, file_id=None, offset=0, limit=8000, read_id="", keyword="", *, address=None):
     """读取当前版。续读携带 read_id 和 next_offset，版本变化时停止。"""
-    return _read(
-        (org_id, project_id, parent_id, file_id, None, None), "", offset, limit, read_id, keyword
-    )
+    target = locator.file_target(org_id, project_id, parent_id, file_id, address)
+    return _read(target, "", offset, limit, read_id, keyword)
 
 
 def read_version(file_address, version, offset=0, limit=8000, read_id="", keyword=""):

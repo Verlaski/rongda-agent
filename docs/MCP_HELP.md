@@ -30,8 +30,8 @@ MCP 可直接用 rongda_help(topic="tool:wait_edit") 查任一工具在本机的
 | “扫码好了” | 只调 list_all_projects。分开报告空组织与查询失败。 |
 | “本目录有多少项” | list_documents(brief=true) 看 total。要区分文件和文件夹，加 include_counts=true，读 counts.files、counts.folders。 |
 | “统计根目录并列出 RD-CLI 开头的文件夹” | 一次 list_documents(org_id=O, project_id=P, folders_only=true, prefix="RD-CLI", include_counts=true)。items 只列匹配项，counts 是本层的统计。要名称时保留明细。 |
-| “全项目有多少份符合条件的材料” | search_documents 传检索条件和 count_only=true。 |
-| “帮我查这一版里‘回款’怎么说” | 已定位的当前稿用 read_document(keyword="回款")。旧稿用 read_version 加版本号。先给命中上下文和版本，找具体文件才跨目录搜索。 |
+| “全项目有多少份符合条件的材料” | search_documents 按文件名传 name，按正文传 content，只计数加 count_only=true。目录内按名称筛选才用 list_documents(keyword=...)。 |
+| “帮我查这一版里‘回款’怎么说” | 当前稿用 read_document(address=文件地址,keyword="回款")。旧稿用 read_version 加版本号。先给命中上下文和版本，找具体文件才跨目录搜索。 |
 | “把这三份都下到电脑上，接着核查” | 同项目一次 download_selection，少量且马上要用时传 background=false。目录里的所有文件用 download_folder。 |
 | “把这一反和二反按新表一起改了传回” | 同项目一次 begin_edit，全部 ready 后只改 local_path，关闭后一次 commit_edit。逐项核验。 |
 | “把我改好的两份发上去” | 直接用原地址与本地稿 prepare_upload_batch(submit=true)，不另拿蓝锁。只看预检时保留默认 false。 |
@@ -42,7 +42,7 @@ MCP 可直接用 rongda_help(topic="tool:wait_edit") 查任一工具在本机的
 
 ## panel · 打开荣大面板
 
-Antigravity 插件服务名为 rongda_agent。App 右侧「+ → 荣大智慧云」以空参数打开唯一的侧栏工具 open_rongda_panel，显示项目总览。锁定人与修改人分别标注，点刷新重新核对。日常查询用原工具，保持内联。内联卡片可收起，展开时不重查、不重提。
+Antigravity 插件服务名为 rongda_agent。App 右侧「+ → 荣大智慧云」以空参数打开唯一的侧栏工具 open_rongda_panel，显示项目总览。锁定人与修改人分别标注，点刷新重新核对。内联卡片默认收起，每次调用独立记忆展开状态。展开详情无需重查或重提。登录时请提示用户展开卡片扫码。侧栏和浏览器面板始终展开。
 
 用户想自己浏览或操作时调用 open_rongda_panel。已有卡片满足要求就沿用。只问数据时直接查对应工具。
 
@@ -153,7 +153,14 @@ CLI 等价命令：edit wait 地址1 地址2 --mode edit --timeout 10800 --hold-
 仅问范围时可用 brief=true。摘要 first、last 是当前页的首尾，不能当成整份历史首尾。CLI 对应 versions --brief。按名称检索只取地址时传 include_path=false，省去路径查询。上传的操作日志仅写实际修改，最多 50 字，不含表情等扩展字符。
 
 
-list_versions 需要 org_id、project_id、parent_id、file_id。历史页码从 1 开始，目录分页从 0 开始。CLI 用 versions "文件地址"。每条 items 的 versionTime 对应项目文档客户端显示的 updateTime，精确到服务端返回的时间。旧字段保留。缺失时为 null，卡片显示横线，不套用最新版时间。
+可将目录项的完整 address 原样传入单文件只读工具，无需拆 ID。保留 ?version=V… 和原有编码。多种定位信息同时提供时必须指向同一文件。
+
+- list_versions(address=地址)、file_status(address=地址) 可以用旧版本地址核对最新版本和状态。文件改名或移动后重新定位。
+- read_document(address=地址)、download_file(address=地址) 核对地址版本。发现变化先查历史，取回最新地址后再读，或用 read_version(address=地址,version="V2") 指定旧稿。download_file 的 expected_version 须与地址一致。
+- document_properties(address=地址) 查属性。document_records(address=地址,kind="activity") 查操作日志，notes 查备注，shares 查分享记录。旧调用可用 org_id、project_id、entry_id。recycle 和 favorites 只按组织与项目定位。
+- list_versions、read_document、download_file 仍可用 org_id、project_id、parent_id、file_id。根目录 parent_id=0 不能省略，file_id 取目录行 id。原来用 file_address 的单文件只读工具也接受 address。上传、上锁和批量编辑沿用原参数。
+
+历史页码从 1 开始，目录分页从 0 开始。CLI 用 versions "文件地址"。每条 items 的 versionTime 对应项目文档客户端显示的 updateTime，精确到服务端返回的时间。旧字段保留。缺失时为 null，卡片显示横线，不套用最新版时间。
 
 调查最近两次修改时调用 download_address(file_address=原地址,recent=2)，再按文件内容自行比对。版本日志仅说明操作，不能代替正文比对。
 
@@ -161,7 +168,7 @@ list_versions 需要 org_id、project_id、parent_id、file_id。历史页码从
 
 - 登录与导航：open_rongda_panel、login、whoami、logout、switch_account、list_all_projects、list_organizations、list_projects、list_documents、directory_tree、search_documents。
 - 读取及下载：file_status、list_papers、readonly_copy、download_file、document_properties、document_records、read_document、read_version、list_versions、download_address、download_version、download_folder、download_selection、download_jobs。
-- 面板内部的 qr_session 负责二维码进度，Agent 请用 login。
+- 面板内部的 qr_session 负责二维码进度，rongda_card_state 只管内联卡片展开状态。两者均无需 Agent 主动调用。扫码登录请用 login。
 - 等候编辑：wait_edit、prepare_edit_draft、adjust_edit_job、list_edit_jobs、claim_edit_job、cancel_edit_job。先读 queue。
 - 云端编辑：begin_edit(files)、commit_edit(session_id, remark, remarks)、abort_edit(session_id)、edit_status(session_id)。参数详见 edit、batch、recover。
 - 普通上传：upload_new_version 更新已有文件，prepare_document_action(action="upload") 首次上传文件或目录，prepare_upload_batch 混合上传。明确上传传 submit=true。只看预检时省略，等用户决定后用 confirm_upload 或 decide_document_action。

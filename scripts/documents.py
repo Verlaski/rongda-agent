@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import auth
 from control import address
-from locator import batch_targets, matches_target
+from locator import batch_targets, file_target, matches_target
 from rdapi import API, check, pick, rows, version
 
 BASE = "/doc/project/"
@@ -15,6 +15,8 @@ SEARCH = BASE + "v345/queryFileByCondition"
 from doc_contract import TYPES, scope_matches
 
 EMPTY = " 返回 -504 查询结果为空"
+SEARCH_HINT = ("文件名用 name，正文用 content，也可用 kind、editor、since、until。"
+               "search_documents 不支持 keyword，目录内筛选用 list_documents(keyword=...)。")
 
 
 @contextmanager
@@ -157,7 +159,7 @@ def search(
     check(kind in ("", *TYPES), "不支持的文件类型")
     check(
         any([name.strip(), content.strip(), kind, since, until, editor.strip()]),
-        "至少指定一个检索条件",
+        "至少指定一个检索条件。" + SEARCH_HINT,
     )
     data = dict(
         projectId=pid,
@@ -284,9 +286,19 @@ def tree(org, pid, parent=0, depth=1):
         )
 
 
-def details(org, pid, fid):
+def _entry(api, fid, target):
+    row = node(api, fid)
+    if target and target[4] is not None:
+        check(row["docType"] == 0 and str(row.get("parentId")) == str(target[2])
+              and row["docName"] == target[4], "文件名或目录与 address 不一致，请刷新目录")
+    return row
+
+
+def details(org=None, pid=None, fid=None, *, address=None):
+    target = file_target(org, pid, None, fid, address, entry=True)
+    org, pid, _, fid = target[:4]
     with project(org, pid) as api:
-        r = node(api, fid)
+        r = _entry(api, fid, target)
         info = item(api, r, {})
         if r["docType"]:
             meta = api.post(BASE + "getFileInfo", dict(fileId=fid, selectType=3))
@@ -349,7 +361,7 @@ def flags(api, fid):
     )
 
 
-def records_with(api, kind, fid=0, page=1, size=30, keyword=""):
+def records_with(api, kind, fid=0, page=1, size=30, keyword="", *, target=None):
     check(1 <= size <= 100 and page >= 1, "记录页码从 1 开始，每页 1 到 100 项")
     pid = int(api.h["projectId"])
     kw = dict(pageNo=page, pageSize=size)
@@ -362,7 +374,7 @@ def records_with(api, kind, fid=0, page=1, size=30, keyword=""):
         d = dict(crmId=int(api.h["crmId"]), suffixTypeList=[])
         fields = "id fileId docId name docType docSource projectId orgId"
     else:
-        r = node(api, fid)
+        r = _entry(api, fid, target)
         if kind == "shares":
             path = "/doc/link/v560/queryDocShareRecords"
             d = dict(id=fid, docSource=0)
@@ -413,9 +425,16 @@ def records_with(api, kind, fid=0, page=1, size=30, keyword=""):
     )
 
 
-def records(org, pid, kind, fid=0, page=1, size=30, keyword=""):
+def records(org, pid, kind, fid=None, page=1, size=30, keyword="", *, address=None):
+    target = None
+    if kind in ("recycle", "favorites"):
+        check(address is None, "回收站和收藏按项目查询，请传 org_id 和 project_id，不传 address")
+        check(org and pid, "回收站和收藏需要 org_id 和 project_id")
+    else:
+        target = file_target(org, pid, None, fid, address, entry=True)
+        org, pid, _, fid = target[:4]
     with project(org, pid) as api:
-        return records_with(api, kind, fid, page, size, keyword)
+        return records_with(api, kind, fid or 0, page, size, keyword, target=target)
 
 
 def papers(org, pid, parent=0, page=0, size=30):

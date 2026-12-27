@@ -140,6 +140,35 @@ def read_file(api, parent, fid, *, for_download=False):
     return full
 
 
+def file_url(file_address=None, address=None):
+    """Accept either spelling, including the compact and escaped forms of one address."""
+    from control import parse_address
+
+    if file_address is not None and address is not None and file_address != address:
+        check(parse_address(file_address) == parse_address(address), "address 与 file_address 不一致")
+    url = address if address is not None else file_address
+    check(url, "请提供完整的 rongda:// 文件地址 address（也支持 file_address）")
+    return url
+
+
+def file_target(org, project, parent, fid, url=None, *, entry=False):
+    """Normalize IDs or a file address before any network access. Zero is a real root."""
+    from control import parse_address
+
+    fields = ("org_id", "project_id", "parent_id", "entry_id" if entry else "file_id")
+    ids = org, project, parent, fid
+    if url is not None:
+        target = parse_address(url)
+        check(min(target[0], target[1], target[3]) > 0, "地址内组织、项目和文件编号必须为正")
+        for name, supplied, decoded in zip(fields, ids, target):
+            check(supplied is None or supplied == decoded, f"{name} 与 address 不一致，请核对文件地址")
+        return target
+    missing = [k for k, value in zip(fields, ids) if value is None and not (entry and k == "parent_id")]
+    check(not missing, "请传 address 或补全 " + "、".join(missing) + "。使用目录行 id，不能用 docId")
+    check(min(org, project, fid) > 0 and (entry or parent >= 0), "请传有效的组织、项目和目录行编号")
+    return (*ids, None, None)
+
+
 def batch_targets(addresses):
     """Decode exactly once so compact and escaped names identify the same target."""
     from control import parse_address
