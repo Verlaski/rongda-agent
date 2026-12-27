@@ -1,5 +1,42 @@
 # Rongda Agent 更新说明
 
+## v1.5.18 · 多份文件，一张下载卡
+
+### 查齐文件再一起下载
+
+需要下载多份当前稿时，助手会优先查齐文件、核对重名项和版本，再按项目合批。同一项目中分散在不同文件夹里的文档可以一起下载，每批最多同时传输 3 份。
+
+### 一张卡片看整批进度
+
+支持 MCP Apps 的助手每次批量下载只显示一张下载卡。收起时能看到已核验的份数，展开后可以查看文件名、版本、大小、保存位置和失败原因。超过 30 份可在原卡片翻页，也可以只看失败项。
+
+![批量下载示例，5 份文件中 3 份已核验，另 2 份正在下载](./docs/images/batch-download.png)
+
+*图为 v1.5.18 的离线演示，使用模拟文件。*
+
+后台下载时，原卡片会自动更新。关闭卡片后下载继续。需要核对进度时，可以让助手查询原任务，无需重新下载。目录浏览和搜索仍会显示各自的查询结果。
+
+### 选择下载方式
+
+- 选取多份当前稿时，MCP 优先使用 `download_selection`，命令行使用 `download-many`。
+- 需要马上核查本地文件时，MCP 传 `background=false` 等待整批完成。后台任务可用 `download_jobs` 查询。
+- 同一份文件的多个历史版本仍用版本下载。整个文件夹仍可按原层级下载。
+
+### 下载与升级
+
+- [通用安装包](https://github.com/Verlaski/rongda-agent/releases/download/v1.5.18/rongda-agent-1.5.18.zip)　适合使用 MCP、交互卡片或多款助手的用户。
+- [CLI 轻量包](https://github.com/Verlaski/rongda-agent/releases/download/v1.5.18/rongda-cli-lite-1.5.18.zip)　适合只用命令行的用户。
+
+首次使用时，可把下面这句话发给本机助手。
+
+```text
+帮我安装这个工具 https://github.com/Verlaski/rongda-agent
+```
+
+已安装完整版时，可以直接说「把荣大 Agent 更新到最新正式版」。升级前先处理正在进行的编辑和排队任务，升级后重新加载荣大连接器。
+
+[安装指南](https://github.com/Verlaski/rongda-agent/blob/v1.5.18/INSTALL.md) · [用户指南](https://github.com/Verlaski/rongda-agent/blob/v1.5.18/docs/USER_GUIDE.md) · [完整变更](https://github.com/Verlaski/rongda-agent/compare/v1.5.17...v1.5.18)
+
 ## v1.5.17 · 卡片独立收起，文件地址直接查询
 
 ### 在对话中只展开你要看的内容

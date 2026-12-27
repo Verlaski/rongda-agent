@@ -51,6 +51,7 @@
 - `download 地址 [--version V2] [--dest 绝对目录]` 保存文件，`readonly 地址 [--version V2]` 生成本机只读副本，不启动 Office。省略版本取当前版。默认下载到系统下载目录下的“荣大智慧云”，不覆盖同名文件。报告实际落盘路径，区分下载版本和查询时的最新版本。
 - `download-folder O P 目录ID [--dest 绝对目录]` 递归保留目录结构和空目录，下载各文件当前版。只有明确要求下载整个项目时才传 `0`。报告文件数、子目录数、大小和失败路径，仅 `complete` 表示全部完成。
 - 比对最近几版可用 `download 地址 --recent 2`（含最新版本），指定多版用 `download 地址 --versions V2 V5`，两者均支持 `--dest 绝对目录`。按实际历史取回，检查返回版本、数量及逐项失败。
+- **多文件默认合批**　先从目录或搜索结果查齐所有目标的带版本地址，按组织和项目分组，跨目录可合并。去重并核对重名与版本冲突后，每组只执行一次 `download-many`，避免每个文件或每一页都调用 `download`。要立即使用文件时等整批完成，后台任务只查原编号。
 - `download-many 地址1 地址2 [--dest 绝对目录] [--background]` 下载同项目多份文件，按序号分目录。后台返回 `job_id`，同一登录期间用 `jobs list`、`jobs show 任务编号 [--page 1]` 查进度，每页 30 项。`jobs pause 任务编号`、`jobs cancel 任务编号` 在批次间生效。`jobs resume 任务编号` 续跑未完成项，`jobs retry 任务编号` 将失败项加入待下载队列，继续处理全部未完成项。
 
 多份联动时，`edit begin`、`edit commit`、`download-many`、`upload-many` 均可加 `--brief`。只压缩成功回执，编辑时仍按 `local_path` 原位修改。下载成功摘要用 `directory` 加 `relative_path` 定位。异常项保留完整信息。

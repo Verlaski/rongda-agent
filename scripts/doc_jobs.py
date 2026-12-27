@@ -310,6 +310,8 @@ def manage(action, job="", page=1):
                 (uid, 30 * (page - 1)),
             )
             return dict(items=[dict(r) for r in result], page=page)
+        if action == "show":
+            return _snapshot(db, job, uid, page)
         db.execute("BEGIN IMMEDIATE")
         task = lookup(db, job, uid)
         state = task["state"]
@@ -347,42 +349,48 @@ def manage(action, job="", page=1):
                 db.execute("UPDATE jobs SET state='queued',worker='' WHERE id=?", (job,))
             run = True
         else:
-            check(action == "show", "不支持的任务操作")
+            raise ValueError("不支持的任务操作")
         db.commit()
         if run:
             launch(job)
-        # One snapshot for status, totals and both lists, even while a worker commits.
-        db.execute("BEGIN")
-        result = lookup(db, job, uid)
-        counts = {
-            x[0]: x[1]
-            for x in db.execute("SELECT state,count(*) FROM items WHERE job=? GROUP BY state", (job,))
-        }
-        items = db.execute(
-            "SELECT seq,address,state,file,bytes,error FROM items WHERE job=? ORDER BY seq LIMIT 30 OFFSET ?",
-            (job, (page - 1) * 30),
-        )
-        failures = db.execute(
-            "SELECT seq,address,file,error FROM items WHERE job=? AND state='failed' "
-            "ORDER BY seq LIMIT 30 OFFSET ?",
-            (job, (page - 1) * 30),
-        )
-        interrupted = (result["state"] == "running" or bool(counts.get("running"))) and _interrupted(
-            result
-        )
-        check(owner(download=True) == uid, "登录已变化")
-        return dict(
-            job_id=job,
-            status=result["state"],
-            counts=counts,
-            directory=result["dest"],
-            page=page,
-            items=[dict(r) for r in items],
-            failures=[dict(r) for r in failures],
-            next_failure_page=page + 1 if page * 30 < counts.get("failed", 0) else None,
-            interrupted=interrupted,
-            next_page=page + 1 if page * 30 < sum(counts.values()) else None,
-        )
+        return _snapshot(db, job, uid, page)
+
+
+def _snapshot(db, job, uid, page):
+    # One snapshot for status, totals and both lists, even while a worker commits.
+    db.execute("BEGIN")
+    result = lookup(db, job, uid)
+    totals = db.execute(
+        "SELECT state, COUNT(*), COALESCE(SUM(bytes),0) FROM items WHERE job=? GROUP BY state", (job,)
+    ).fetchall()
+    counts = {r[0]: r[1] for r in totals}
+    completed_bytes = sum(r[2] for r in totals if r[0] == "complete")
+    items = db.execute(
+        "SELECT seq,address,state,file,bytes,error FROM items WHERE job=? ORDER BY seq LIMIT 30 OFFSET ?",
+        (job, (page - 1) * 30),
+    )
+    failures = db.execute(
+        "SELECT seq,address,file,error FROM items WHERE job=? AND state='failed' "
+        "ORDER BY seq LIMIT 30 OFFSET ?",
+        (job, (page - 1) * 30),
+    )
+    interrupted = (result["state"] == "running" or bool(counts.get("running"))) and _interrupted(
+        result
+    )
+    check(owner(download=True) == uid, "登录已变化")
+    return dict(
+        job_id=job,
+        status=result["state"],
+        counts=counts,
+        completed_bytes=completed_bytes,
+        directory=result["dest"],
+        page=page,
+        items=[dict(r) for r in items],
+        failures=[dict(r) for r in failures],
+        next_failure_page=page + 1 if page * 30 < counts.get("failed", 0) else None,
+        interrupted=interrupted,
+        next_page=page + 1 if page * 30 < sum(counts.values()) else None,
+    )
 
 
 if __name__ == "__main__":

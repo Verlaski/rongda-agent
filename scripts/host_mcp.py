@@ -17,7 +17,7 @@ import outlines
 from platform_store import state_dir
 from ui_protocol import Surface
 
-URI = "ui://rongda/documents-v21.html"
+URI = "ui://rongda/documents-v22.html"
 PANE_URI = "ui://rongda/panel-v20.html"
 MIME = "text/html;profile=mcp-app"
 OPEN_PANEL = "open_rongda_panel"
@@ -154,7 +154,7 @@ class RongdaServer(FastMCP):
     async def list_tools(self):
         tools = await super().list_tools()
         if not self.surface().native:
-            tools = [t for t in tools if t.name != "rongda_card_state"]
+            tools = [t for t in tools if t.name not in {"rongda_card_state", "rongda_download_progress"}]
         sidebar = self._sidebar(self.extensions())
         for tool in tools:
             if sidebar and tool.name == OPEN_PANEL:

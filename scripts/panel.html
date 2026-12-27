@@ -190,6 +190,48 @@ body.aux main{margin:0;height:100%;display:flex;flex-direction:column;border:0;b
 @media(prefers-reduced-motion:reduce){
  body.busy #progress{animation:none;background:#2973e5}
 }
+/* A batch stays in the originating card, including progress and pagination. */
+.dlSummary{display:flex;align-items:center;gap:6px 12px;flex-wrap:wrap}
+.dlSummary h2{font-size:18px;overflow-wrap:anywhere}
+.dlSummary small{margin-left:auto;font-variant-numeric:tabular-nums}
+.dlBar{display:flex;height:5px;border-radius:5px;margin:12px 0;background:var(--line);overflow:hidden}
+.dlBar i{background:var(--blue)}
+.dlBar[data-done=true] i{background:#0b9476}
+.dlBar span{background:#e49230}
+@media(prefers-reduced-motion:no-preference){.dlBar>*{transition:width .25s}}
+.dlTools,.dlPage,.dlLocation{display:flex;gap:4px 8px;align-items:center;flex-wrap:wrap}
+.dlTools{margin:0 0 8px;min-height:30px}
+.dlTools button,.dlPage button,.dlLocation button{padding:5px 7px;font-size:12px}
+.dlTools button[aria-pressed=true]{background:#2874e21a}
+.dlList{scrollbar-width:thin;overflow-anchor:none;margin-bottom:10px}
+.dlList .row{display:grid;grid-template-columns:28px minmax(0,1fr) 52px 78px 66px;min-height:42px;gap:8px;font-size:13px;padding:9px 8px;align-items:center}
+.dlList .head{position:sticky;top:0;z-index:1;font-size:12px;min-height:30px;padding-block:5px}
+.dlList .row>span:nth-last-child(-n+2){text-align:right;font-variant-numeric:tabular-nums}
+.dlName{min-width:0;overflow-wrap:anywhere}
+.dlName small{display:block;overflow-wrap:anywhere}
+.dlState{font-size:12px;color:var(--muted)}
+.dlState[data-state=running]{color:var(--blue)}
+.dlState[data-state=complete]{color:#08765c}
+:root[data-theme=dark] .dlState[data-state=complete]{color:#65d4ae}
+.dlState[data-state=failed],.dlName .dlError,.dlHint[data-error=true]{color:#ad511a}
+:root[data-theme=dark] :is(.dlState[data-state=failed],.dlName .dlError,.dlHint[data-error=true]){color:#ffbd7a}
+.dlPage{justify-content:flex-end;margin-bottom:7px}
+.dlPage[hidden],.dlTools [hidden]{display:none}
+.dlLocation{width:100%}
+.dlLocation span{min-width:0;flex:1;overflow-wrap:anywhere;user-select:text}
+.dlHint{overflow-wrap:anywhere}
+@media(max-width:560px){
+ .dlSummary h2{font-size:16px}
+ .dlSummary small{margin-left:0}
+ .dlList .row{grid-template-columns:22px minmax(0,1fr) 44px 58px;padding-inline:2px;gap:4px 6px}
+ .dlList .row .dlBytes{display:none}
+ .dlTools{gap:3px}
+ .dlTools button{padding-inline:4px}
+}
+@media(max-width:390px){
+ .dlList .row{grid-template-columns:minmax(0,1fr) 37px 54px}
+ .dlList .row .dlIndex{display:none}
+}
 </style>
 <main><header><svg viewBox="0 0 32 32" fill="none"><rect width="32" height="32" rx="9" fill="#175ed4"/><path d="M8 21h15a4 4 0 000-8 7.1 7.1 0 00-13.8 1A3.6 3.6 0 008 21Z" stroke="white" stroke-width="2"/><path d="m13 17 3-3 3 3m-3-2v9" stroke="white" stroke-width="2"/></svg><b>荣大智慧云</b><span class="pill">生产环境</span><span class="sp"></span><button id="auth" title="查看账号和组织">连接中</button><button id="sign">扫码登录</button><button id="exit" hidden>退出登录</button><span id="digest"></span><button type="button" id="fold" hidden aria-controls="content foot" aria-expanded="true">收起</button></header><div id="progress"></div><div id="alert" role="status"></div><div id="content"><p>正在加载项目文档…</p></div><footer id="foot">荣大智慧云 · 项目文档</footer></main>
 <script>
@@ -205,6 +247,7 @@ if(live){
  document.body.classList.add('live')
 }
 function expire(){
+ downloadCard?.close();downloadCard=null
  expired=true; liveReady=false; token=''; rev++; qrRev++; current=null; orgNames={}
  document.querySelector('main').textContent='此面板已关闭或登录状态已变化，请回到对话重新打开。'
 }
@@ -237,7 +280,17 @@ async function liveRequest(name,args={}){
 if(embed)document.body.classList.add('embed')
 let seq=0,calls=new Map(),current,rev=0,orgNames={},qrRev=0,waitingForScan=false
 function send(method,params,id){parent.postMessage({jsonrpc:'2.0',method,params,...(id?{id}:{})},'*')}
-function rpc(method,params){return new Promise((resolve,reject)=>{let id=++seq;calls.set(id,{resolve,reject});send(method,params,id)})}
+function rpc(method,params){
+ return new Promise((resolve,reject)=>{
+  const id=++seq
+  if(params?.name==='rongda_download_progress'){
+   // An unanswered progress read must not freeze the card or restart a transfer.
+   const timeout=setTimeout(()=>{calls.delete(id);reject(Error('读取进度超时'))},15000)
+   calls.set(id,{resolve:r=>{clearTimeout(timeout);resolve(r)},reject:e=>{clearTimeout(timeout);reject(e)}})
+  }else calls.set(id,{resolve,reject})
+  send(method,params,id)
+ })
+}
 function unpack(result){
  if(result?.isError)throw Error(result.content?.[0]?.text||'请求失败')
  if(result?._meta?.rongda_view?.view)return result._meta.rongda_view
@@ -576,7 +629,153 @@ function queueView(d){
 }
 
 
+// Only this card polls the existing, account-scoped job. No transfer or chat operation here.
+let downloadCard=null
+const downloadStates={queued:'排队中',running:'下载中',complete:'已完成',partial:'部分失败',
+ paused:'已暂停',cancelled:'已取消',failed:'失败'}
+function downloadLabel(d){
+ const phase=d.interrupted?'已中断':downloadStates[d.status]||'待核实'
+ const failed=d.failed?' · '+d.failed+' 份失败':''
+ const detail=d.status==='partial'&&failed&&!d.interrupted?'':(' · '+phase)
+ return '批量下载 · '+d.completed+'/'+d.total+' 份'+failed+detail
+}
+function downloadActive(d){
+ return !d.interrupted&&(d.status==='queued'||d.status==='running'||d.counts.running>0)
+}
+function showDownloads(initial){
+ const id=initial.job_id
+ let data=initial,timer=0,closed=false,reading=false,failedOnly=false,stale=false
+ const title=el('h2'),size=el('small'),head=el('div',null,'dlSummary')
+ title.setAttribute('role','status')
+ head.append(title,size)
+ const bar=el('div',null,'dlBar'),done=el('i'),failed=el('span')
+ bar.setAttribute('role','progressbar')
+ bar.setAttribute('aria-label','已下载并核验的文件数')
+ bar.append(done,failed)
+ const tools=el('div',null,'dlTools'),hint=el('small',null,'dlHint')
+ const failures=btn('只看失败',()=>read(1,!failedOnly))
+ const refresh=refreshButton('刷新进度',()=>read(data.page,failedOnly))
+ tools.append(hint,spacer(),failures,refresh)
+ const list=el('div',null,'scroll dlList')
+ const pager=el('div',null,'dlPage'),pageNumber=el('small')
+ const prev=btn('上一页',()=>read(data.page-1,failedOnly))
+ const next=btn('下一页',()=>read(data.page+1,failedOnly))
+ pager.append(prev,pageNumber,next)
+ const location=el('div',null,'dlLocation')
+ const copyDir=btn('复制目录',()=>copy(data.directory,copyDir))
+ location.append(el('span','保存位置　'+initial.directory),copyDir)
+ box.append(head,bar,tools,list,pager)
+ foot.append(location)
+ function row(item){
+  const r=el('div',null,item?'row':'row head')
+  const file=el('span',item?item.name:'文件名称','dlName')
+  let state='状态'
+  if(item){
+   const pending=item.state==='pending'
+   state=pending?(data.status==='cancelled'?'已取消':data.status==='paused'?'已暂停':'待下载'):
+    item.state==='running'&&data.interrupted?'待核实':downloadStates[item.state]||'待核实'
+   if(item.file||item.relative_path){
+    file.title=item.file||item.relative_path
+    const relative=item.relative_path||(item.file.startsWith(data.directory)?item.file.slice(data.directory.length+1):item.file)
+    const subdir=relative.replace(/[^\\/]+$/,'')
+    if(subdir)file.append(el('small','子目录 '+subdir))
+   }
+   if(item.error)file.append(el('small',item.error,'dlError'))
+  }
+  const status=el('span',state,'dlState')
+  if(item)status.dataset.state=item.state
+  r.append(el('span',item?item.seq:'序号','dlIndex'),file,el('span',item?item.version:'版本','ver'),
+    el('span',item?sz(item.bytes||((item.state==='complete')?0:null)):'大小','dlBytes'),status)
+  return r
+ }
+ function controls(){
+  refresh.disabled=reading
+  failures.disabled=reading
+  prev.disabled=reading||data.page<=1
+  next.disabled=reading||!(failedOnly?data.next_failure_page:data.next_page)
+ }
+ function paint(reset=false){
+  current=data
+  placement(data)
+  title.textContent=downloadLabel(data)
+  size.textContent='已核验 '+sz(data.bytes)
+  const total=Math.max(1,data.total)
+  done.style.width=data.completed/total*100+'%'
+  failed.style.width=data.failed/total*100+'%'
+  bar.dataset.done=String(data.status==='complete')
+  bar.setAttribute('aria-valuenow',String(data.completed))
+  bar.setAttribute('aria-valuemax',String(total))
+  const counts=data.counts
+  let label=downloadActive(data)?['自动更新',counts.running&&counts.running+' 份处理中',
+    counts.pending&&counts.pending+' 份待下载'].filter(Boolean).join(' · '):''
+  if(data.interrupted)label='进程中断，请先核实已保存的文件。'
+  else if(data.status==='paused'||data.status==='cancelled')label=counts.running?'正在核验在途文件':'已下载的文件仍保留在本机。'
+  else if(data.status==='partial'||data.status==='failed')label='请核对失败原因，无需重新下载整批。'
+  else if(data.status==='complete')label='全部文件已核验'
+  hint.textContent=label
+  hint.dataset.error=String(!!data.interrupted)
+  failures.hidden=!data.failed&&!failedOnly
+  failures.textContent=failedOnly?'查看全部':'只看失败'
+  failures.setAttribute('aria-pressed',String(failedOnly))
+  const rows=failedOnly?data.failures:data.items
+  const top=reset?0:list.scrollTop
+  list.replaceChildren(row(),...rows.map(row))
+  if(!rows.length)list.append(el('p','本页暂无记录','hint'))
+  list.scrollTop=top
+  pager.hidden=data.page===1&&!(failedOnly?data.next_failure_page:data.next_page)
+  pageNumber.textContent=(failedOnly?'失败项 · ':'')+'第 '+data.page+' 页'
+  controls()
+  resize()
+ }
+ function schedule(){
+  clearTimeout(timer)
+  if(!closed&&!document.hidden&&downloadActive(data)&&!reading&&
+     (liveReady||connected||window.openai?.callTool)){
+   timer=setTimeout(()=>read(data.page,failedOnly),stale?8000:2000)
+  }
+ }
+ async function read(page,only){
+  if(closed||reading)return
+  reading=true
+  clearTimeout(timer)
+  controls()
+  try{
+   const update=await request('rongda_download_progress',{job_id:id,page})
+   if(closed)return
+   if(update?.view!=='downloads'||update.job_id!==id||update.page!==page)throw Error('任务不匹配')
+   const reset=page!==data.page||only!==failedOnly
+   const changed=reset||stale||JSON.stringify(data)!==JSON.stringify(update)
+   data=update;failedOnly=only;stale=false
+   if(changed)paint(reset)
+  }catch(e){
+   if(closed)return
+   stale=true
+   hint.dataset.error='true'
+   hint.textContent='进度暂未更新，保留上次结果。请核对当前登录，或点刷新进度。'
+   digest.textContent=downloadLabel(data)+' · 待刷新'
+  }finally{
+   reading=false
+   if(!closed){controls();schedule()}
+  }
+ }
+ function visibility(){
+  clearTimeout(timer)
+  if(!document.hidden&&downloadActive(data))read(data.page,failedOnly)
+ }
+ document.addEventListener('visibilitychange',visibility)
+ downloadCard={id,schedule,close(){
+  closed=true;clearTimeout(timer)
+  document.removeEventListener('visibilitychange',visibility)
+ }}
+ paint()
+ schedule()
+}
+
 function render(d){
+ if(downloadCard){
+  if(d.view==='downloads'&&downloadCard.id===d.job_id)return
+  downloadCard.close();downloadCard=null
+ }
  waitingForScan=false
  placement(d)
  if(['orgs','projects','account','login'].includes(d.view)){trail=[];lastHistory=null}
@@ -586,6 +785,7 @@ function render(d){
  if(live)window.scrollTo(0,0)
  clearTimeout(queueTimer);queueEpoch++
  current=d;qrRev++;box.replaceChildren();foot.replaceChildren();alertBox.textContent='';logged(d.logged_in,d.user)
+ if(d.view==='downloads')return showDownloads(d)
  if(d.view==='browser'){
   box.append(el('p',d.message))
   return
@@ -786,6 +986,7 @@ let sidebar=embed&&document.documentElement.dataset.rongdaPane==='aux_pane', fol
 if(sidebar)document.body.classList.add('aux')
 const fold=$('fold'),digest=$('digest'),main=document.querySelector('main')
 function summarize(d){
+ if(d.view==='downloads')return downloadLabel(d)
  const place=[d.project,d.folders?.at?.(-1)?.name].filter(Boolean).join(' / ')
  const file=d.source?.docName||d.target?.docName||d.folder_name||''
  const status={verified:'已核验',completed:'已完成',ready:'已取稿',waiting:'等待中',held:'已持锁',
@@ -936,7 +1137,7 @@ if(embed){
     theme(hostContext.theme)
     clearTimeout(timer);connected=true;send('ui/notifications/initialized',{})
     // Some bridges deliver the result before acknowledging initialization.
-    initFold(null,true);resize(true)
+    initFold(null,true);downloadCard?.schedule();resize(true)
     if(!current)box.replaceChildren(el('p','等待工具结果…'),btn('查看组织',orgs))
    }).catch(e=>{clearTimeout(timer);if(!current){error(e);box.replaceChildren(btn('重试连接',connect))}})
  }
@@ -952,7 +1153,7 @@ if(embed){
  if(!method&&calls.has(id)){let c=calls.get(id);calls.delete(id);err?c.reject(Error(err.message)):c.resolve(result)}
  if(method==='ui/notifications/tool-result')display(params)
  if(method==='ui/notifications/host-context-changed'&&params?.theme)theme(params.theme)
- if(method==='ui/resource-teardown'){ownerObserver?.disconnect();ownerQueue=[];current=null;clearTimeout(queueTimer);queueEpoch++;qrRev++;rev++;parent.postMessage({jsonrpc:'2.0',id,result:{}},'*')}
+ if(method==='ui/resource-teardown'){downloadCard?.close();downloadCard=null;ownerObserver?.disconnect();ownerQueue=[];current=null;clearTimeout(queueTimer);queueEpoch++;qrRev++;rev++;parent.postMessage({jsonrpc:'2.0',id,result:{}},'*')}
  })
  if(parent!==window)connect()
  if(typeof ResizeObserver==='function')new ResizeObserver(()=>resize()).observe(main)

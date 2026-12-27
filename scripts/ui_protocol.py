@@ -1,4 +1,5 @@
 """Rongda view contract. No MCP, browser, host configuration, or network imports."""
+
 from dataclasses import dataclass
 from typing import Literal
 
@@ -17,9 +18,53 @@ def panel(kind, **data):
     return dict(view=kind, environment="生产环境", logged_in=True, **data)
 
 
+def download_view(task):
+    """One view for the whole job. Only display names and full local paths, never transfer URLs."""
+    from urllib.parse import unquote, urlsplit
+
+    def row(item):
+        source = urlsplit(item.get("address", ""))
+        relative = item.get("relative_path")
+        name = (
+            unquote(source.path.rsplit("/", 1)[-1]) or (relative or "").replace("\\", "/").rsplit("/", 1)[-1]
+        )
+        version = item.get("version") or source.query.partition("version=")[-1]
+        return {
+            "seq": item["seq"],
+            "name": name,
+            "version": version,
+            "state": item.get("state", "complete"),
+            "file": item.get("file"),
+            "relative_path": relative,
+            "bytes": item.get("bytes"),
+            "error": item.get("error"),
+        }
+
+    counts = task["counts"]
+    items = [row(r) for r in task["items"]]
+    return panel(
+        "downloads",
+        job_id=task["job_id"],
+        status=task["status"],
+        counts=counts,
+        total=sum(counts.values()),
+        completed=counts.get("complete", 0),
+        failed=counts.get("failed", 0),
+        bytes=task.get("completed_bytes", sum(r["bytes"] or 0 for r in items if r["state"] == "complete")),
+        directory=task["directory"],
+        interrupted=bool(task.get("interrupted")),
+        page=task.get("page", 1),
+        next_page=task.get("next_page"),
+        items=items,
+        failures=[row(dict(r, state="failed")) for r in task.get("failures", [])],
+        next_failure_page=task.get("next_failure_page"),
+    )
+
+
 @dataclass(frozen=True)
 class PanelTarget:
     """A direct navigation request. Resolve only the requested view, never a write."""
+
     view: StartView
     org_id: int | None = None
     project_id: int | None = None
@@ -52,6 +97,7 @@ class PanelTarget:
 @dataclass(frozen=True)
 class Surface:
     """Features negotiated on one connection. Never set a process-wide current host."""
+
     native: bool = False
     sidebar: bool = False
 

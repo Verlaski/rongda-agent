@@ -103,13 +103,15 @@ def register(commands):
     cmd.add_argument("decision", choices=["confirm", "cancel"])
     cmd.add_argument("reply", help="本次预检后用户回复原文")
     for op in ("download-many", "lock-many", "unlock-many"):
-        cmd = commands.add_parser(op)
+        download = op == "download-many"
+        help_text = "下载多份当前稿的首选。先查齐完整地址并去重，跨目录同项目一次下载，勿逐个调用。" if download else None
+        cmd = commands.add_parser(op, description=help_text, **({"help": help_text} if download else {}))
         cmd.add_argument(
-            "addresses", nargs="+", help="同一项目的完整 rongda:// 文件地址"
+            "addresses", nargs="+", help="同一项目下带版本的完整 rongda:// 文件地址，每份文件只传一次"
         )
-        if op == "download-many":
+        if download:
             cmd.add_argument("--brief", action="store_true",help="成功返回目录和各文件相对路径")
-            cmd.add_argument("--background", action="store_true")
+            cmd.add_argument("--background", action="store_true", help="转入后台并返回 job_id。需立即使用文件时省略。")
             cmd.add_argument("--dest", default="")
     cmd = commands.add_parser("jobs")
     cmd.add_argument(

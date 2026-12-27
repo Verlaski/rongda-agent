@@ -97,6 +97,12 @@ def _handshake(proc, report, antigravity):
     _check({"rongda://help/manual", "rongda://help/user-guide"} <= resources.keys(),
            "荣大 MCP 缺少本地帮助资源。")
     inline = tools["list_documents"]["_meta"]["ui"]["resourceUri"]
+    if "rongda_download_progress" in tools:
+        progress = tools["rongda_download_progress"]
+        _check(progress.get("_meta", {}).get("ui") == {"visibility": ["app"]}
+               and progress.get("annotations", {}).get("readOnlyHint") is True
+               and tools["download_selection"].get("_meta", {}).get("ui", {}).get("resourceUri") == inline,
+               "下载卡片或只读进度接口未正确注册。")
     if report["panel"] and not antigravity:
         _check(tools[PANEL]["_meta"]["ui"]["resourceUri"] == inline, "通用面板没有关联内联资源。")
     for tool in (["list_documents", PANEL] if antigravity else ["list_documents"]):

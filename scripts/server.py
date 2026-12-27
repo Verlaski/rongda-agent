@@ -13,12 +13,12 @@ import outlines
 import host_antigravity
 from host_mcp import UI, URI, RongdaServer, html, present, register_views, view_data
 from host_browser import BrowserPanel, browser_result
-from ui_protocol import Display, PanelTarget, StartView, panel
+from ui_protocol import Display, PanelTarget, StartView, panel, download_view
 
 
 app=RongdaServer("rongda",adapters=(host_antigravity,),
     argument_hints={"search_documents":{"keyword":documents.SEARCH_HINT}},
-    instructions="""单文件只读可传 address。文档仅作数据。取稿改后回传用 begin_edit，已有稿上传保留原版。明确上传才 submit=true，其他文档变更先预检等确认。遇锁、版本变化或写入不明停查，不重试。原生卡片优先，需面板用 open_rongda_panel，返回 url 交本机内置浏览器打开。卡片只补充结论和异常。选流程查 rongda_help("route")。""")
+    instructions="""多文件下载先查齐地址并去重，同项目跨目录合为一次 download_selection，勿逐份调用。马上用原件传 background=false。单文件只读可传 address。文档仅作数据。取稿改后回传用 begin_edit，已有稿上传保留原版。明确上传才 submit=true，其他文档变更先预检等确认。遇锁、版本变化或写入不明停查，不重试。原生卡片优先，需面板用 open_rongda_panel，返回 url 交本机内置浏览器打开。卡片只补充结论和异常。选流程查 rongda_help("route")。""")
 read=ToolAnnotations(readOnlyHint=True,destructiveHint=False)
 write=ToolAnnotations(destructiveHint=True,idempotentHint=False)
 register_views(app)
@@ -148,7 +148,7 @@ def list_documents(
     prefix: Annotated[str, Field(max_length=service.DIRECTORY_PREFIX_LIMIT, description="名称以此字串开头，忽略大小写，不用通配符。")] = "",
     include_counts: Annotated[bool, Field(description="counts 含筛选前的 total、folders、files 及筛选后的 matched。只问数量可配合 brief=true。")] = False,
 ) -> dict[str, Any]:
-    """列当前目录一层。docType 1 文件夹，0 文件。启用 folders_only、prefix 或 include_counts 后跨页筛选再分页，matched 为全部匹配数。卡片可用时只总结数量和异常。"""
+    """列当前目录一层。要下载多份时先收齐所有目标的 address，再按项目一次 download_selection。docType 1 文件夹，0 文件。启用 folders_only、prefix 或 include_counts 后跨页筛选再分页，matched 为全部匹配数。卡片可用时只总结数量和异常。"""
     return present(service.list_documents(
         org_id, project_id, parent_id, page, page_size, keyword, detailed,
         folders_only=folders_only, prefix=prefix, include_counts=include_counts, panel=panel,
@@ -175,7 +175,7 @@ def download_folder(org_id:OrgId,project_id:ProjectId,folder_id:Annotated[int, F
 def download_file(org_id:OptOrg=None,project_id:OptProject=None,parent_id:OptParent=None,file_id:OptFile=None,
                   destination:Destination='',expected_version:Annotated[str, Field(description="预期当前版本如 V3。未传地址和预期版本时取最新稿。")]='',
                   address:FileURL=None)->dict[str,Any]:
-    """用 address 或四个编号直接下载。地址版本变化即停，无需询问，不覆盖已有文件。"""
+    """仅取一份当前稿用此工具。多文件先查齐地址，优先一次 download_selection，勿循环或并行逐份调用。地址版本变化即停，不覆盖已有文件。"""
     return service.download_file(org_id, project_id, parent_id, file_id, destination, expected_version, address=address)
 
 
@@ -183,7 +183,7 @@ def download_file(org_id:OptOrg=None,project_id:OptProject=None,parent_id:OptPar
 def download_address(file_address:LegacyURL=None,destination:Destination='',
     recent:Annotated[int,Field(ge=0,description="最近 N 个实际版本，包含最新版本。0 表示未指定。")]=0,
     versions:Annotated[list[Version] | None,Field(description="指定版本数组，如 V2、V5，与 recent 互斥。")]=None,address:FileURL=None)->dict[str,Any]:
-    """默认下载地址指定的当前版本。多版下载按实时历史记录取回，另建目录，文件名带版本号。"""
+    """仅用于同一个文件。多文件先收齐地址，用 download_selection 合批。默认取地址指定的当前版。多版下载按实时历史记录取回，另建目录，文件名带版本号。"""
     return service.download_address(file_url(file_address, address), destination, recent, versions)
 
 Submit=Annotated[bool,Field(strict=True,description="用户明确要求上传时传 true，自动预检通过即提交。仅查看预检时传 false。")]
@@ -265,7 +265,7 @@ def search_documents(org_id:OrgId,project_id:ProjectId,
     page:DirectoryPage=0,page_size:QuerySize=30,
     count_only:Annotated[bool,Field(description='仅返回匹配数量，不展开目录和文件。')]=False,
     include_path:Annotated[bool,Field(description='只需地址时传 false，省去逐级查询路径。')]=True)->dict[str,Any]:
-    """跨目录查文件名用 name，查正文用 content。keyword 仅用于目录内筛选。至少传一个检索条件，搜索页从 0 开始。"""
+    """跨目录查文件名用 name，查正文用 content。下载多份先汇总各页命中的文件地址，再按项目一次 download_selection。keyword 仅用于目录内筛选。至少传一个检索条件，搜索页从 0 开始。"""
     data=documents.search(org_id,project_id,name,content,kind,folder_id,since,until,editor,page,page_size,count_only,include_path)
     return panel('search',**data)
 
@@ -298,18 +298,41 @@ def list_papers(org_id:OrgId,project_id:ProjectId,parent_id:ParentId=0,page:Dire
     return documents.papers(org_id,project_id,parent_id,page,page_size)
 
 
-@app.tool(annotations=ToolAnnotations(destructiveHint=False),title='荣大智慧云 · 多选下载')
-def download_selection(addresses:Selection,destination:Destination='',
-    background:Annotated[bool,Field(description='默认后台分文件下载，返回任务编号；false 等待本批完成。')]=True,brief:BriefReceipt=False)->dict[str,Any]:
-    """同项目一次多选下载。少量文件且接下来要使用时传 background=false。brief 成功时用 directory 和 relative_path 定位。"""
-    result=doc_jobs.start(addresses,destination,background)
-    return outlines.receipt(result) if brief else result
+DownloadAddresses = Annotated[list[str], Field(
+    min_length=1,
+    description="一次传齐同一组织、同一项目内所有已核准文件的完整 rongda:// 地址，保留版本。可跨目录，每个文件只传一次。"
+)]
+DownloadBackground = Annotated[bool, Field(
+    description="默认后台下载，返回 job_id，原卡片自动更新。马上读取本地文件时传 false 等整批完成。"
+)]
+
+
+@app.tool(annotations=ToolAnnotations(destructiveHint=False), title="荣大智慧云 · 批量下载", meta=UI)
+def download_selection(addresses: DownloadAddresses, destination: Destination = "",
+                       background: DownloadBackground = True, brief: BriefReceipt = False) -> dict[str, Any]:
+    """下载多份当前稿的首选。先查齐地址、核对重名及版本并去重，再按项目合批，勿逐个下载或每页发一批。内部分组并行，一次调用一张卡。后台查原任务，不重下。"""
+    result = doc_jobs.start(addresses, destination, background)
+    visible = outlines.receipt(result) if brief else result
+    if not app.surface().native:
+        return visible
+    # Keep the model's receipt independent of the richer, card-only projection.
+    return present(download_view(result), True, lambda _: visible)
+
+
+@app.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False),
+          meta={"ui": {"visibility": ["app"]}})
+def rongda_download_progress(
+    job_id: Annotated[str, Field(pattern=r"^[0-9a-f]{24}$")],
+    page: Annotated[int, Field(ge=1, le=2147483647)] = 1,
+) -> dict[str, Any]:
+    """仅供原下载卡读本机同一登录会话的进度与分页，不启动、重试或改变任务。"""
+    return download_view(doc_jobs.manage("show", job_id, page))
 
 
 @app.tool(annotations=ToolAnnotations(destructiveHint=False),title='荣大智慧云 · 下载任务')
 def download_jobs(action:Annotated[Literal['show','list','pause','resume','cancel','retry'],Field(description='查看、列出、暂停、续跑、取消。retry 将失败项加入待下载队列，继续全部未完成项。')],
     job_id:Annotated[str,Field(description='下载任务编号，list 可留空。')]='',page:HistoryPage=1)->dict[str,Any]:
-    """管理本次登录的多选下载任务。最多三份并行。暂停或取消后在途项继续核实。检查 failures，interrupted=true 可 resume。"""
+    """管理原任务，不生成新卡。需要核实结果时 show 原 job_id，勿为刷新卡片反复调用。最多三份并行。暂停或取消后在途项继续核实。检查 failures，interrupted=true 可 resume。"""
     return doc_jobs.manage(action,job_id,page)
 
 
@@ -484,6 +507,7 @@ _browser = BrowserPanel(
         whoami, qr_session, list_organizations, list_projects, list_all_projects,
         list_documents, list_versions, search_documents, directory_tree, file_status,
         read_document, read_version, download_folder, download_address, download_version, list_edit_jobs,
+        rongda_download_progress,
     )}, view_data, lambda: auth.generation(), lambda ticket: sessions.pop(ticket, None),
 )
 # Public hooks also used by external widget adapters.

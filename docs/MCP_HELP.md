@@ -32,7 +32,7 @@ MCP 可直接用 rongda_help(topic="tool:wait_edit") 查任一工具在本机的
 | “统计根目录并列出 RD-CLI 开头的文件夹” | 一次 list_documents(org_id=O, project_id=P, folders_only=true, prefix="RD-CLI", include_counts=true)。items 只列匹配项，counts 是本层的统计。要名称时保留明细。 |
 | “全项目有多少份符合条件的材料” | search_documents 按文件名传 name，按正文传 content，只计数加 count_only=true。目录内按名称筛选才用 list_documents(keyword=...)。 |
 | “帮我查这一版里‘回款’怎么说” | 当前稿用 read_document(address=文件地址,keyword="回款")。旧稿用 read_version 加版本号。先给命中上下文和版本，找具体文件才跨目录搜索。 |
-| “把这三份都下到电脑上，接着核查” | 同项目一次 download_selection，少量且马上要用时传 background=false。目录里的所有文件用 download_folder。 |
+| “把这三份都下到电脑上，接着核查” | 先查齐目标地址并去重，同一项目跨目录一次 download_selection(addresses=[…], background=false, brief=true)，不要逐份下载。整目录用 download_folder，同文件多版用 download_address(versions=[…])。 |
 | “把这一反和二反按新表一起改了传回” | 同项目一次 begin_edit，全部 ready 后只改 local_path，关闭后一次 commit_edit。逐项核验。 |
 | “把我改好的两份发上去” | 直接用原地址与本地稿 prepare_upload_batch(submit=true)，不另拿蓝锁。只看预检时保留默认 false。 |
 | “等他改完告诉我” | wait_edit(mode="notify")，不占位。要本人接手选 reserve，要 Agent 预改并接手选 edit，先读 queue。 |
@@ -92,7 +92,14 @@ total 是本层筛选前总数，跨页筛选的 matched 是全部匹配数。in
 | 只取三份原件作核对 | download_selection(addresses=原地址数组, background=false, brief=true) | status 为 complete。摘要中用 directory 拼接各自的 relative_path，保留原始地址和版本作后续依据 |
 | 本地已有更新稿，并要新传一份附表 | 一次 prepare_upload_batch。清单中更新行使用 file_address，新增行使用 target_folder，都带 local_file | 明确上传才 submit=true。按清单顺序核对 id、version、status 和 crc64，部分失败只核查对应文件 |
 
-多选下载同任务最多同时传三份。后台任务先查 download_jobs。暂停或取消后不领取下一批，在途文件继续核验。查看 counts、failures、next_failure_page。旧进程仍运行时先等其退出，interrupted=true 可用 resume。retry 会把失败项加回队列并继续原有待下载项。
+**批量下载的默认步骤**
+
+1. 已有带版本 address 就复用。只有名称时，先用 list_documents 或 search_documents 覆盖所需目录及分页。按目录定位重名文件，先确认不明确的范围，不边查边下。
+2. 按组织和项目分组。同项目不同目录可在同一批，按文件编号去重。同一文件的冲突版本先核对，不擅自取最新。每组只调用一次 download_selection，不把一批拆成并行单文件调用。指定整目录、同一文件多版、本地编辑分别走 download_folder、download_address(versions=[…])、begin_edit。
+3. 需要接着核查本地文件时传 background=false。只要求下载时沿用默认后台，收到 job_id 先报已启动。原卡片展示整批进度。无需为了更新显示反复调用工具，也不要切到 CLI 再发起同一批。
+4. 接下来要用结果或用户询问时用 download_jobs(action="show", job_id=原编号) 核实。每页 30 项，卡片内翻页不重新下载。仅 complete 且逐项核验成功才算全部完成。部分失败保留成功项，先报告原因，按用户要求处理原任务。
+
+多选下载同任务最多同时传三份。暂停或取消后不领取下一批，在途文件继续核验。查看 counts、failures、next_failure_page。旧进程仍运行时先等其退出，interrupted=true 可用 resume。retry 会把失败项加回队列并继续原有待下载项。
 
 编辑会话的摘要会保留 session_id 和每份 ready 原件的绝对 local_path。提交成功后按文件行 id 对应原版和新版。遇到锁被接手、版本变化、回读不符或来源更新失败时先核实，不要重做提交。
 
@@ -168,7 +175,7 @@ CLI 等价命令：edit wait 地址1 地址2 --mode edit --timeout 10800 --hold-
 
 - 登录与导航：open_rongda_panel、login、whoami、logout、switch_account、list_all_projects、list_organizations、list_projects、list_documents、directory_tree、search_documents。
 - 读取及下载：file_status、list_papers、readonly_copy、download_file、document_properties、document_records、read_document、read_version、list_versions、download_address、download_version、download_folder、download_selection、download_jobs。
-- 面板内部的 qr_session 负责二维码进度，rongda_card_state 只管内联卡片展开状态。两者均无需 Agent 主动调用。扫码登录请用 login。
+- 面板内部的 qr_session 负责二维码进度，rongda_card_state 只管内联卡片展开状态，rongda_download_progress 只读本机任务。均无需 Agent 主动调用。扫码登录请用 login。
 - 等候编辑：wait_edit、prepare_edit_draft、adjust_edit_job、list_edit_jobs、claim_edit_job、cancel_edit_job。先读 queue。
 - 云端编辑：begin_edit(files)、commit_edit(session_id, remark, remarks)、abort_edit(session_id)、edit_status(session_id)。参数详见 edit、batch、recover。
 - 普通上传：upload_new_version 更新已有文件，prepare_document_action(action="upload") 首次上传文件或目录，prepare_upload_batch 混合上传。明确上传传 submit=true。只看预检时省略，等用户决定后用 confirm_upload 或 decide_document_action。

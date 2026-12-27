@@ -30,6 +30,7 @@ _ARGS = {
     "download_version": "file_address version",
     "download_folder": _SCOPE + "folder_id",
     "list_edit_jobs": "job_id",
+    "rongda_download_progress": "job_id page",
     "qr_session": "ticket",
 }
 _REQUIRED = {
@@ -39,6 +40,7 @@ _REQUIRED = {
     "read_version": "file_address version", "download_address": "file_address",
     "download_version": "file_address version", "download_folder": _SCOPE + "folder_id",
     "list_edit_jobs": "job_id",
+    "rongda_download_progress": "job_id",
 }
 
 
@@ -65,7 +67,7 @@ def allowed(name, args):
                 return False
         else:
             minimum = 0 if key in ("parent_id", "folder_id", "offset", "page") else 1
-            if key == "page" and name == "list_versions":
+            if key == "page" and name in ("list_versions", "rongda_download_progress"):
                 minimum = 1
             maximum = {"page_size": 300, "limit": 50000}.get(key, 2**63 - 1)
             if type(value) is not int or not minimum <= value <= maximum:
@@ -115,6 +117,8 @@ class _Page:
             return name == "qr_session" and ("ticket" not in args or args["ticket"] == self.ticket)
         if name == "qr_session":
             return False
+        if name == "rongda_download_progress":
+            return self.view == "downloads" and args["job_id"] == self.job_id
         if name == "list_edit_jobs":
             return self.view == "queue" and args["job_id"] == self.job_id
         return True
