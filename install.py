@@ -166,7 +166,7 @@ def run(args):
         server = ag._config(settings.read_bytes())["mcpServers"]["agent"]
         previous_root = Path(server["args"][-1]).parent.parent
         archive = ag.rollback(ag_config())
-        if (previous_root/core.STATE).is_file() and server == {**core.launch(previous_root), "env":{"RONGDA_HOST":"antigravity"}}:
+        if (previous_root/core.STATE).is_file() and server == {**core.launch(previous_root), "env":server["env"]}:
             with core.exclusive(previous_root):
                 state = core.registry(previous_root)
                 state["hosts"].pop("antigravity", None)

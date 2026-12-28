@@ -15,6 +15,28 @@ from tempfile import TemporaryDirectory
 HERE = Path(__file__).resolve().parent
 BACKUP = "mcp_config.pre-rongda-plugin.bak"
 FILES = ("assets/logo.png", "mcp_config.json", "plugin.json")
+WAKE_FILES = ("hooks.json", "sidecars/queue/sidecar.json")
+
+
+def wake_files(stage, python, adapter):
+    import shlex
+    args = [str(python.absolute()), "-B", "-X", "utf8", str(adapter.absolute()), "bind"]
+    if os.name == "nt":
+        if any(c in p for p in args for c in ('"', '%', '\r', '\n')):
+            raise ValueError("插件路径无法安全传给 Windows 命令解释器。")
+        command = " ".join('"'+p+'"' if i in (0,4) else p for i,p in enumerate(args))
+    else:
+        command = shlex.join(args)
+    hooks = {"rongda-queue": {"PostToolUse": [{
+        "matcher": "^(call_mcp_tool|mcp_rongda_agent_wait_edit|mcp_rongda_wait_edit|mcp__rongda_agent__wait_edit)$",
+        "hooks": [{"type":"command","command":command}],
+    }]}}
+    sidecar = {"display_name":"荣大排队接手","description":"仅在新任务到位时向发起排队的对话提醒一次。",
+               "command":args[0],"args":args[1:-1]+["serve"],"restart_policy":"on-failure"}
+    for filename, data in zip(WAKE_FILES,(hooks,sidecar)):
+        file=stage/filename
+        file.parent.mkdir(exist_ok=True,parents=True)
+        file.write_text(json.dumps(data,ensure_ascii=False,indent=2)+"\n",encoding="utf8")
 
 
 def render(stage: Path, root: Path, python: Path | None = None):
@@ -36,6 +58,9 @@ def render(stage: Path, root: Path, python: Path | None = None):
         "args": ["-B", "-X", "utf8", str(server.absolute())],
         "env": {"RONGDA_HOST": "antigravity"},
     }
+    if (scripts / "queue_wake.py").is_file():
+        service["env"]["RONGDA_QUEUE_WAKE"] = "1"
+        wake_files(stage, python, scripts / "queue_wake.py")
     (stage / "assets").mkdir(parents=True)
     shutil.copyfile(HERE / manifest["logo"], stage / manifest["logo"])
     for filename, data in (("plugin.json", manifest), ("mcp_config.json", {"mcpServers": {"agent": service}})):
@@ -132,7 +157,7 @@ def restore(raw: bytes, saved: bytes) -> bytes:
 
 
 def _check_target(target: Path):
-    for item in [target, target / "assets", *(target / f for f in FILES)]:
+    for item in [target, target / "assets", target / "sidecars", target / "sidecars/queue", *(target / f for f in FILES + WAKE_FILES)]:
         if item.is_symlink() or getattr(item, "is_junction", lambda: False)():
             raise ValueError("插件路径为链接，未覆盖。")
     if not target.exists():
@@ -141,7 +166,7 @@ def _check_target(target: Path):
     servers = _config((target / "mcp_config.json").read_bytes()).get("mcpServers", {})
     if (manifest.get("name") != "rongda" or manifest.get("displayName") != "荣大智慧云"
             or set(servers) != {"agent"} or not isinstance(servers["agent"], dict)
-            or servers["agent"].get("env") != {"RONGDA_HOST": "antigravity"}):
+            or servers["agent"].get("env") not in ({"RONGDA_HOST": "antigravity"}, {"RONGDA_HOST":"antigravity","RONGDA_QUEUE_WAKE":"1"})):
         raise ValueError("已有其他同名插件，未覆盖。")
 
 
@@ -179,7 +204,12 @@ def install(root: Path, config: Path, *, python: Path | None = None, validator: 
             subprocess.run([validator, "plugin", "validate", str(stage), "--strict"], check=True, stdout=subprocess.DEVNULL)
         before = settings.read_bytes() if settings.exists() else None
         after = migrate(before, server) if before is not None else None
-        changed = [f for f in FILES if not (target / f).is_file() or (target / f).read_bytes() != (stage / f).read_bytes()]
+        files = FILES + tuple(f for f in WAKE_FILES if (stage / f).is_file())
+        if target.exists() and any((target / f).exists() for f in WAKE_FILES):
+            old_env=_config((target/"mcp_config.json").read_bytes())["mcpServers"]["agent"].get("env",{})
+            if "RONGDA_QUEUE_WAKE" not in old_env or files == FILES:
+                raise ValueError("原插件已有其他钩子或后台服务，未覆盖。")
+        changed = [f for f in files if not (target / f).is_file() or (target / f).read_bytes() != (stage / f).read_bytes()]
         if before != after:
             with backup.open("xb") as out:
                 undo.callback(_undo_migration, settings, backup, before, after, temp)
@@ -194,6 +224,7 @@ def install(root: Path, config: Path, *, python: Path | None = None, validator: 
             (target / "assets").mkdir(exist_ok=True)
             for name in changed:
                 dst = target / name
+                dst.parent.mkdir(parents=True,exist_ok=True)
                 if dst.exists():
                     prev = temp / ("old-" + dst.name)
                     shutil.copyfile(dst, prev)

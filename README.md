@@ -14,14 +14,14 @@
 
 <div align="center">
 
-[![下载 Rongda Agent v1.5.18](https://img.shields.io/badge/下载-v1.5.18-1665D8?style=for-the-badge&logo=github)](https://github.com/Verlaski/rongda-agent/releases/download/v1.5.18/rongda-agent-1.5.18.zip)
+[![下载 Rongda Agent v1.5.19](https://img.shields.io/badge/下载-v1.5.19-1665D8?style=for-the-badge&logo=github)](https://github.com/Verlaski/rongda-agent/releases/download/v1.5.19/rongda-agent-1.5.19.zip)
 [![License Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-2563EB?style=for-the-badge)](./LICENSE)
 ![Python 3.11 / 3.12](https://img.shields.io/badge/Python-3.11%20%7C%203.12-3776AB?style=for-the-badge&logo=python&logoColor=white)
 ![Windows 和 macOS](https://img.shields.io/badge/Windows-macOS-087F79?style=for-the-badge)
 
 </div>
 
-[开始使用](#开始使用) · [本次更新](https://github.com/Verlaski/rongda-agent/releases/tag/v1.5.18) · [客户端功能对照](./docs/USER_GUIDE.md#客户端功能对照) · [终端安装](#终端安装)
+[开始使用](#开始使用) · [本次更新](https://github.com/Verlaski/rongda-agent/releases/tag/v1.5.19) · [客户端功能对照](./docs/USER_GUIDE.md#客户端功能对照) · [终端安装](#终端安装)
 
 ## 让 AI 助手帮你安装
 
@@ -33,13 +33,13 @@
 
 **正在执行安装的 AI 助手，请先阅读 [INSTALL.md](./INSTALL.md)。** [机器可读清单](./install-manifest.json) 列出了可选宿主。通用包自动完成核心自检。Kimi Work 需要在个人插件页完成启用。
 
-## v1.5.18 更新
+## v1.5.19 更新
 
-**一次说清要下载的多份文件，助手按项目合批下载。** 同一项目中的文件可以分布在不同目录。在支持 MCP Apps 的助手中，每次批量下载只生成一张下载卡。
+**多份修订稿一起回传时，断网后可以接着传。** 助手持锁逐份预传。连接中断时自动换连接重试，已传好的文件保留进度。恢复后，助手先核对原稿、版本和编辑锁，再继续传剩余文件。
 
-收起时看已核验份数，展开后可核对文件名、版本、大小和保存位置。后台下载时进度就在原卡片里更新。文件多时可以翻页，部分失败时可单独看失败项和原因。
+Antigravity 插件支持排队到位后提醒原对话。重新加载插件后，对新发起的排队任务生效。桌面通知与会话提醒分别显示状态。
 
-[查看更新说明和界面示例](./CHANGELOG.md) · [下载 v1.5.18](https://github.com/Verlaski/rongda-agent/releases/tag/v1.5.18)
+[查看更新说明和界面示例](./CHANGELOG.md) · [下载 v1.5.19](https://github.com/Verlaski/rongda-agent/releases/tag/v1.5.19)
 
 ## 关于 Rongda Agent
 
@@ -93,7 +93,7 @@ Agent 可以主动申请荣大智慧云的本地编辑锁，在编辑期间保�
 
 ![排队中的单份测试文件，当前选择由助手等候编辑、只改不传](./docs/images/queue.png)
 
-默认等待 **3 小时**。取得本地编辑锁后，默认保留 **10 分钟** 等待接手，两项时长都可调整。排队期间电脑需要保持运行并联网。后台每 30 分钟复核云端版本。能否在当前对话中收到提醒，取决于 AI 助手是否支持以及卡片是否仍在运行。也可以随时查询排队进度。
+默认等待 **3 小时**。取得本地编辑锁后，默认保留 **10 分钟** 等待接手，两项时长都可调整。排队期间电脑需要保持运行并联网。后台每 30 分钟复核云端版本。新版 Antigravity 插件可在新任务到位时提醒发起排队的原对话一次，可能消耗一次模型调用。其他助手的提醒方式取决于宿主能力，也可以随时查询排队进度。
 
 ### 🔍 项目文档检索与历史版本追溯
 
@@ -117,13 +117,13 @@ Agent 可以读取当前版本及历史版本的文档内容，查询各版本�
 
 ## 开始使用
 
-1. **安装**　下载 [Windows 和 macOS 通用安装包](https://github.com/Verlaski/rongda-agent/releases/download/v1.5.18/rongda-agent-1.5.18.zip)，解压后按[终端安装](#终端安装)运行一次安装器，重新加载 AI 助手的荣大连接器。
+1. **安装**　下载 [Windows 和 macOS 通用安装包](https://github.com/Verlaski/rongda-agent/releases/download/v1.5.19/rongda-agent-1.5.19.zip)，解压后按[终端安装](#终端安装)运行一次安装器，重新加载 AI 助手的荣大连接器。
 2. **登录**　在对话里输入“登录荣大”，如果登录卡片已收起，点「展开」显示二维码，再用荣大智慧云 App 扫码并在手机上确认。已登录时可直接使用。
 3. **选择文件**　回复“已登录”查看有权限访问的组织和项目。可从目录选择文件，也可直接提供文件地址。支持交互卡片的助手会在对话中展示操作结果。
 
 **已有用户升级**　对 AI 助手说“把荣大 Agent 更新到最新正式版”。完成后重载荣大连接器并打开新对话。若有正在进行的编辑或排队任务，请先完成或取消。
 
-[查看完整用户指南](./docs/USER_GUIDE.md) · [查看 v1.5.18 更新说明](https://github.com/Verlaski/rongda-agent/releases/tag/v1.5.18)
+[查看完整用户指南](./docs/USER_GUIDE.md) · [查看 v1.5.19 更新说明](https://github.com/Verlaski/rongda-agent/releases/tag/v1.5.19)
 
 <sub>独立开发的第三方工具，非荣大官方出品。访问范围以当前登录账号的权限为准。</sub>
 

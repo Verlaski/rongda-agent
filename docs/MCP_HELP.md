@@ -80,7 +80,9 @@ total 是本层筛选前总数，跨页筛选的 matched 是全部匹配数。in
 3. 用户已经要求回传时，调用 commit_edit，例如 {"session_id":"<上一步原值>","remark":"更新采购说明报告期"}。无需追加确认。要求先看效果时先展示修改并告知仍有锁。用户明确放弃时调用 abort_edit，保留本地副本。不要对会话副本走普通上传。
 4. 逐项核对。verified 表示版本、存储编号和大小已回读核实，报告 new_version。unchanged 表示内容字节不变，已释放蓝锁且未新增版本。completed 可能同时包含这两类结果。其他状态查 recover。
 
-提交时程序在持锁期间预传、登记，核验基准版本、文件身份、可写性和本人本次锁。释放后立即发起普通版本提交。这两次请求之间仍有竞争窗口。不要同时在其他客户端编辑同一文件。同账号可沿用同一蓝锁，锁时间无法识别所有人工编辑。
+持锁期间逐份预传修改过的文件。临时断链后等待 1 秒、2 秒各重试一次，每次使用独立连接。全部预传完成才登记文件。核验基准版本、文件身份、可写性和本人本次锁后，解锁并立即提交新版。这两次请求之间仍有竞争窗口。不要同时在其他客户端编辑同一文件。同账号可沿用同一蓝锁，锁时间无法识别所有人工编辑。
+
+预传中断后先查 edit_status(session_id)。仅 stage=preupload_cos 且 safe_to_retry=true 时，可在原回传授权下用 commit_edit(session_id) 续传。沿用原副本和原日志，跳过已完成文件，中断的单份从头上传。不要循环调用。cloud_mutated=false 表示尚未登记文件、解锁或写入新版，COS 上可能已有临时对象。preuploaded / to_upload 统计已预传份数和需上传的修订稿总数。
 
 ## batch · 一次处理多份稿件
 
@@ -125,10 +127,11 @@ CLI 等价操作
 2. 首先向用户报告文件、排队状态、截止时间、保留期与可选项。例如“正在等两份回复都空闲，最多等 3 小时。我先改独立副本，拿到最新版后再核对迁移。你也可以改成只改不传、只提醒、自己接手或调整时长。”若无具体改稿要求，只等候，不自行改正文。系统通知是否可见取决于系统设置。
 3. edit 且 waiting 时立即 prepare_edit_draft(job_id)。保存 drafts 每项的 id、draft_version、base_path 和 draft_path。只编辑 draft_path；base_path 留作比对。下载不成功时保留原任务，到接手后按最新稿处理。只改不传禁止另走普通上传。
 4. 只在 waiting 时用 adjust_edit_job(job_id,mode="notify") 或调整 draft_only、timeout、hold_seconds。timeout 从原登记时刻起算。取消用 cancel_edit_job。更改为 notify 或 reserve 时停止预改。其他操作勿并发修改同一稿。
-5. 后台在等待期间每 30 分钟核对线上版本并保存 checkpoint。原卡片存活且宿主接受 ui/message 时请求当前对话复查。自动事件不代表用户授权。先查 list_edit_jobs(job_id)，核对 heartbeat_at、checkpoint 和状态。对照 id 逐项确认，必要时用 file_status。CLI、关闭卡片或宿主不接受消息时无法保证唤醒模型；不要承诺离线自动完成。宿主有定时唤醒能力时可在本对话安排每 30 分钟检查，终态或接手后停止。
-6. available 表示曾经空闲，没有占位。acquiring 是取稿中。held 后在 expires 前调用 claim_edit_job(job_id)。reserve 须本人就绪后再接手，handed_off 后由本人用荣大客户端编辑、解锁。edit 接手得到 ready 和 session_id。核对 draft_version、version、version_changed；即使版本号相同也必须检查实际内容。无预改稿时直接基于 local_path 修改。
-7. 把 base_path 到 draft_path 的改动逐项应用到最新 local_path，保留同事新增内容。若同一段、表格或公式被双方改动，请用户取舍。严禁用预改稿整个覆盖最新稿。仅原指令明确要求上传且核对通过时 commit_edit。draft_only 会拒绝提交，先保存并交付本地稿，再用 abort_edit 释放锁。
-8. timeout 等待已结束；expired 保留期已过且已释放；cancelling 仍需查到最终状态。attention 查 message、edit_status 和云端锁，不自动重试。后台意外退出或登录改变时先检查原会话及人工编辑情况。
+5. 使用 Antigravity 桌面插件时，wait_edit 交给宿主绑定本次调用的 conversationId。若返回 conversation_wake.status=unbound，紧接着用 list_edit_jobs 核对是否已变成 armed。online 为近期服务心跳，未绑定或持续离线时告知用户，不要承诺已设置唤醒，不另开排队。held 后由插件后台向原分支请求一次提醒，卡片可关闭。edit 立即核对并 claim_edit_job，按最新原件改稿。reserve 等本人准备好，notify 只报告空闲。notification=sent 仅为桌面通知，conversation_wake.status=accepted 仅表示宿主受理。failed、skipped、unknown 或长时间未受理时核实任务并及时人工接手，勿重复投递。
+6. 后台在等待期间每 30 分钟核对线上版本并保存 checkpoint。原卡片存活且宿主接受 ui/message 时请求当前对话复查。自动事件不代表用户授权。先查 list_edit_jobs(job_id)，核对 heartbeat_at、checkpoint 和状态。对照 id 逐项确认，必要时用 file_status。CLI、缺少后台插件且关闭卡片或宿主不接受消息时无法保证唤醒模型；不要承诺离线自动完成。宿主有定时唤醒能力时可在本对话安排每 30 分钟检查，终态或接手后停止。
+7. available 表示曾经空闲，没有占位。acquiring 是取稿中。held 后在 expires 前调用 claim_edit_job(job_id)。reserve 须本人就绪后再接手，handed_off 后由本人用荣大客户端编辑、解锁。edit 接手得到 ready 和 session_id。核对 draft_version、version、version_changed；即使版本号相同也必须检查实际内容。无预改稿时直接基于 local_path 修改。
+8. 把 base_path 到 draft_path 的改动逐项应用到最新 local_path，保留同事新增内容。若同一段、表格或公式被双方改动，请用户取舍。严禁用预改稿整个覆盖最新稿。仅原指令明确要求上传且核对通过时 commit_edit。draft_only 会拒绝提交，先保存并交付本地稿，再用 abort_edit 释放锁。
+9. timeout 等待已结束；expired 保留期已过且已释放；cancelling 仍需查到最终状态。attention 查 message、edit_status 和云端锁，不自动重试。后台意外退出或登录改变时先检查原会话及人工编辑情况。
 
 CLI 等价命令：edit wait 地址1 地址2 --mode edit --timeout 10800 --hold-seconds 600 [--draft-only]，edit draft 任务编号，edit jobs [任务编号]，edit adjust 任务编号 --mode notify，edit claim 任务编号，edit cancel 任务编号。edit adjust 也可改 --timeout、--hold-seconds、--draft-only 或 --no-draft-only。接手后改用会话编号。
 
@@ -145,7 +148,9 @@ CLI 等价命令：edit wait 地址1 地址2 --mode edit --timeout 10800 --hold-
 | blocked / not_started | 查逐项 message。开始阶段整批被拦截时没有新增锁。提交阶段被拦截时先核实原锁，保留本地稿。 |
 | conflict / VERSION_CONFLICT | 报告基准及云端版本，停止，不使用新地址强行重传。保留本地稿供合并。 |
 | LOCK_CHANGED、同名人工窗口或登录变化 | 停止，不接管人工编辑。核对原账号和客户端。 |
-| ready / locked / staging / staged | 会话可能仍有蓝锁。只有整批 ready 且修改已核实时才能提交。放弃用 abort_edit。staging 表示预传中或中断，禁止重放。staged 仅表示文件登记，未证明版本已更新。 |
+| ready / locked | 整批 ready 且修改已核实时才首次提交。用户放弃时用 abort_edit。 |
+| staging / cos_ready / preupload_failed / preupload_blocked | 分别为预传中或中断、已预传、断链重试耗尽、预传受阻。仅会话 stage=preupload_cos 且 safe_to_retry=true 可原会话续传。旧记录没有该标记时勿重放。 |
+| registering / staged | 文件登记结果不明或已登记，均未证明新版写入。stage=register 或 publish 时不得重放。 |
 | acquiring / releasing / submitting / unverified | 中断或响应不明确。用 edit_status、list_versions 和 file_status 核对。matches_upload=true 表示当前版本匹配预传目标。不要重复提交或盲目解锁。 |
 | attention | 部分完成或需核对。报告每份文件的状态、保留稿路径和人工待办。已成功项不回滚。 |
 

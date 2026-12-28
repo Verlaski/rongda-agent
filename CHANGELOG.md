@@ -1,5 +1,30 @@
 # Rongda Agent 更新说明
 
+## v1.5.19 · 多文件回传支持断线恢复
+
+### 持锁回传大文件
+
+多份修订稿会逐份预传到临时存储。遇到临时断链，助手会分别等待 1 秒和 2 秒，各换一次连接重试。全部修订稿预传完成后，才开始登记文件、解锁和提交新版。普通批量上传和批量下载的并发设置保持原样。
+
+### 断线后从原会话继续
+
+保留原稿和编辑锁，告诉助手「查一下刚才的编辑会话，确认可以续传再继续」。卡片会显示已预传份数和可否续传。已预传的文件会跳过，中断的那一份从头上传。
+
+助手通过 `edit_status` 核对账号、版本、编辑锁和本地副本。仅在 `stage=preupload_cos` 且 `safe_to_retry=true` 时使用原会话编号继续。已进入文件登记、解锁或正式提交阶段的任务，需先逐项核对，禁止重复提交。旧版本中断的会话不能直接套用新规则。
+
+### Antigravity 排队到位提醒
+
+更新并重新加载 Antigravity 插件后，新建的排队任务在取得编辑锁或检测到空闲时，可向发起任务的原对话提醒一次，可能消耗一次模型调用。桌面通知与原对话提醒分别记录状态。仅提醒模式不会自动锁定文件，助手仍按原授权处理。
+
+### 下载安装
+
+- [通用安装包](https://github.com/Verlaski/rongda-agent/releases/download/v1.5.19/rongda-agent-1.5.19.zip) 适用于 Codex、Antigravity 等助手，包含 MCP 和 CLI。
+- [CLI 轻量包](https://github.com/Verlaski/rongda-agent/releases/download/v1.5.19/rongda-cli-lite-1.5.19.zip) 适用于只使用命令行的场景。
+
+升级前先处理未完成的编辑与排队任务。升级后重新加载荣大连接器。需要排队到位提醒的 Antigravity 用户请一并更新插件。
+
+[安装指南](https://github.com/Verlaski/rongda-agent/blob/v1.5.19/INSTALL.md) · [操作指南](https://github.com/Verlaski/rongda-agent/blob/v1.5.19/docs/USER_GUIDE.md) · [完整变更](https://github.com/Verlaski/rongda-agent/compare/v1.5.18...v1.5.19)
+
 ## v1.5.18 · 多份文件，一张下载卡
 
 ### 查齐文件再一起下载

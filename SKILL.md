@@ -1,7 +1,7 @@
 ---
 name: rongda-cli
 metadata:
-  version: "1.5.18"
+  version: "1.5.19"
 description: 荣大智慧云项目文档、rongda:// 地址、检索、历史、下载、本地编辑锁、排队与上传。
 ---
 

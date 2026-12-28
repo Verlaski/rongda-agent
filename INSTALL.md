@@ -49,4 +49,4 @@ Windows 也可用 `py -3 -B -X utf8 install.py install --host HOST --json` 或 `
 - `plan --host HOST --json` 仅预演。指定目标目录用 `--target`。需要独立版本时选 `--isolated`。同版本文件缺失可用 `install --repair`。
 - 旧版核心不自动升级，先说明受影响的共享入口。用户明确同意升级后加 `--upgrade`。与现有注册冲突时，不要擅自使用 `--replace`。默认不会降级。
 - `doctor --host HOST --json` 检查安装和宿主配置，不登录。自检时 CLI 和 MCP 每步默认 30 秒，可用环境变量 `RONGDA_CHECK_TIMEOUT` 调大，0 表示不限时。
-- Antigravity 安装前会备份旧的裸入口，仅迁移确认属于荣大的配置。需要撤回时可在解压目录运行 `python install.py --rollback-antigravity`。其他宿主保留原状。
+- Antigravity 安装前会备份旧的裸入口，仅迁移确认属于荣大的配置。插件包含原对话排队提醒，生效后新建的排队任务到位时可触发一次模型调用。需要撤回时可在解压目录运行 `python install.py --rollback-antigravity`。其他宿主保留原状。

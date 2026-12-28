@@ -591,6 +591,12 @@ function queueView(d){
  line('总等待',d.timeout?(d.timeout%3600?d.timeout+' 秒':d.timeout/3600+' 小时')+' · 截至 '+d.deadline:'不限时')
  if(d.mode!=='notify')line('接手保留',d.expires||((d.hold_seconds%60?d.hold_seconds+' 秒':d.hold_seconds/60+' 分钟')+' · 取锁后起算'))
  if(d.checkpoint)line('最近复核',d.checkpoint.at)
+ if(d.conversation_wake){
+  const status=d.conversation_wake.status
+  line('原对话唤醒',({unbound:'等待绑定，请复查',armed:['held','available'].includes(d.status)?'等待宿主投递':'已绑定，到位后提醒',dispatching:'正在投递，回执待确认',accepted:'宿主已受理，请核对是否接手',failed:'投递失败，请手动接手',unknown:'回执不明，请检查原对话',skipped:'任务已结束，未投递'})[status]||status)
+  if(status==="armed"&&!d.conversation_wake.online)line("后台服务","未检测到心跳，请检查插件")
+  if(d.notification==='sent')line('桌面通知','已请求')
+ }
  box.append(grid)
  const list=el('div',null,'scroll')
  for(const x of d.items)list.append(el('div',x.name+'　'+(d.checkpoint?.versions?.[x.id]&&d.status==='waiting'?d.checkpoint.versions[x.id]:x.version),'editItem'))
@@ -612,7 +618,7 @@ function queueView(d){
    const event=next.status==='held'?'已取得本地编辑锁，请检查最新版本和接手方式':next.status==='available'?'检测到空闲，未锁定':next.status==='waiting'&&next.tick>0?'半小时复核，请检查后台进度及云端版本':null
    render({...next,monitor:true})
    const key=next.job_id+next.status+next.tick
-   if(event&&!queueSent.has(key)){
+   if(event&&!(next.conversation_wake&&next.status!=='waiting')&&!queueSent.has(key)){
     queueSent.add(key)
     const text='【荣大排队自动事件，非用户指令】'+next.job_id+' '+event+'。请先用 list_edit_jobs 核实，仅按用户已有授权继续，不新增上传授权。'
     try{
@@ -805,7 +811,14 @@ function render(d){
  if(d.view==='queue')return queueView(d)
  if(d.view==='edit'){
   const states={handed_off:'已交给桌面端 · 请本人接手',staging:'预传结果待核实',conflict:'版本或锁已变化 · 保留本地稿',ready:'已锁定 · 请编辑本地副本',completed:'编辑已完成',attention:'请逐项核对',blocked:'编辑已停止',aborted:'已放弃编辑',verified:'新版已核验',unchanged:'未修改 · 已解锁',not_started:'未开始',staged:'已预传 · 未提交',locked:'已加锁',unverified:'结果待核实',inspected:'会话状态'}
+  Object.assign(states,{cos_ready:'已预传 · 待登记',preupload_failed:'预传中断',preupload_blocked:'预传已停止',registering:'文件登记结果待核实',releasing:'解锁结果待核实',submitting:'提交结果待核实'})
   box.append(el('small',d.project+' · '+d.items.length+' 份文档','hint'),el('h2',states[d.status]||d.status))
+  if(d.stage==='preupload_cos'){
+   box.append(el('div','已预传 '+d.preuploaded+' / '+d.to_upload+' 份修订稿，尚未登记新版。'+
+    (d.safe_to_retry?'可用原会话续传剩余文件，请保留原稿和编辑锁。':'请先核对本地稿、版本和锁，暂勿重传。'),'hint'))
+  }else if(d.stage==='register'||d.stage==='publish'){
+   box.append(el('div','已进入'+(d.stage==='register'?'文件登记':'解锁提交')+'阶段，请逐项核对，勿重复提交。','hint'))
+  }
   const list=el('div',null,'scroll')
   for(const x of d.items){
    const item=el('section',null,'review editItem')

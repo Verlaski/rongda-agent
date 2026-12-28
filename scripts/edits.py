@@ -1,6 +1,6 @@
 """Per-user, cross-process native editing. No credentials or document bytes in receipts."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 import hashlib
 import json
@@ -10,6 +10,7 @@ import secrets
 from functools import partial
 import upload_core
 import threading
+import time
 
 import auth
 import control
@@ -23,6 +24,9 @@ BASE = "/doc/project/"
 DONE = {"handed_off", "verified", "unchanged", "aborted", "not_started"}
 SAVE = threading.Lock()
 WORKERS = 4
+COS_BACKOFF = (1, 2)
+PREUPLOAD = "preupload_cos"
+PREUPLOAD_STATES = {"ready", "staging", "cos_ready", "preupload_failed"}
 
 
 def root():
@@ -71,11 +75,18 @@ def load(sid):
     return s
 
 
-def report(s, status):
+def report(s, status, *, retry=False):
     keys = ("id","parent","name","version","status","local_path","new_version","remark","crc64","message",
-            "cloud_version","cloud_state","matches_upload","lock_time","origin_warning")
+            "cloud_version","cloud_state","matches_upload","lock_time","origin_warning","cos_attempts")
+    progress = {}
+    if s.get("stage"):
+        progress = dict(stage=s["stage"], safe_to_retry=retry)
+        if s["stage"] == PREUPLOAD:
+            # Only temporary COS objects can exist here. No /doc/insert or version writes.
+            progress.update(cloud_mutated=False, preuploaded=sum(x["status"]=="cos_ready" for x in s["items"]),
+                            to_upload=sum(x.get("changed",False) for x in s["items"]))
     return dict(view="edit", draft_only=s.get("draft_only",False), queue_job=s.get("queue_job",""), logged_in=True, session_id=s["session_id"], status=status, project=s["project"],
-                org_id=s["org"], project_id=s["pid"],
+                org_id=s["org"], project_id=s["pid"], **progress,
                 items=[rdapi.pick(x,*keys) for x in s["items"]])
 
 
@@ -294,30 +305,63 @@ def inspect_draft(s,x,a,*,checks,lookup,origins=None):
     path=local(s,x)
     with path.open("rb") as f:
         digest=hashlib.file_digest(f,"sha256").hexdigest()
+    if s.get("stage")==PREUPLOAD:
+        check(digest==x["digest"],"本地稿与首次预传时不一致，停止续传，请核对原稿")
     if origins is not None and digest!=x["original"]:
         origins[x["id"]]=upload_core.guard_upload(a,row,path)
     save(s,x,digest=digest,changed=digest!=x["original"],message="")
 
 
+def can_resume(s):
+    # Legacy "staging" also covered /doc/insert. Never infer replay safety from it.
+    return s.get("stage")==PREUPLOAD and all(
+        x["status"] in PREUPLOAD_STATES and "digest" in x and "target" not in x
+        and (x["status"]!="cos_ready" or (x.get("cos_key") and x.get("md5") and x.get("size")))
+        for x in s["items"])
+
+
 def stage(s,x,a,*,origins,checks):
+    if not x["changed"] or x["status"]=="cos_ready":
+        return
+    for attempt,delay in enumerate((0,*COS_BACKOFF)):
+        if delay:
+            time.sleep(delay)
+        # Each retry gets a fresh HTTP pool, STS, COS client, object and snapshot.
+        with (documents.project(s["org"],s["pid"]) if attempt else nullcontext(a)) as api:
+            r=guard(s,x,api,checks=checks)
+            p=local(s,x)
+            origin=origins.get(x["id"])
+            if origin is not None:
+                origin.recheck(api,r,p)
+            with upload_core.snapshot(p,x["digest"]) as (buf,size,md5):
+                save(s,x,status="staging",cos_attempts=x.get("cos_attempts",0)+1)
+                try:
+                    key,crc=rdapi.stage(api,p,buf,True)
+                except Exception as exc:
+                    if not rdapi.transient_cos_error(exc):
+                        save(s,x,status="preupload_blocked")
+                        raise
+                    if attempt<len(COS_BACKOFF):
+                        continue
+                    save(s,x,status="preupload_failed")
+                    raise RuntimeError("COS 预传中断，未登记版本，请查看 safe_to_retry。"+type(exc).__name__) from None
+                save(s,x,status="cos_ready",cos_key=key,crc64=crc,size=size,md5=md5)
+                return
+
+
+def register(s,x,a,*,origins,checks):
     if not x["changed"]:
         return
-    r=guard(s,x,a,checks=checks)
-    p=local(s,x)
-    origin=origins.get(x["id"])
-    if origin is not None:
-        origin.recheck(a,r,p)
-    save(s,x,status="staging")
-    with upload_core.snapshot(p,x["digest"]) as (buf,size,md5):
-        key,crc=rdapi.stage(a,p,buf)
-    evidence(s,x,a)
+    check(x["status"]=="cos_ready","缺少预传结果")
+    r,_=evidence(s,x,a)
     uid=int(s["user"])
-    common=dict(docName=x["name"],docSize=size,projId=s["pid"],updateBy=uid,docPath=key,
+    common=dict(docName=x["name"],docSize=x["size"],projId=s["pid"],updateBy=uid,docPath=x["cos_key"],
                 xbType=r.get("xbType") or 0,docDescript=x["remark"])
+    save(s,x,status="registering")
     info=a.post("/doc/insert",dict(**common,parentId=x["parent"],docSource=0,createBy=uid,
-                                  validateName=False,docHashcode=md5))
+                                  validateName=False,docHashcode=x["md5"]))
     check(info.get("rfsId"),"未取得文件存储编号")
-    save(s,x,status="staged",crc64=crc,target=info["rfsId"],size=size,
+    save(s,x,status="staged",target=info["rfsId"],
          payload=dict(**common,id=x["id"],docId=x["doc"],docRfs=info["rfsId"]))
 
 
@@ -363,18 +407,26 @@ def finish(session_id, *, abort=False, remark="", remarks=None, queue_job=""):
               "排队保留中，用 claim_edit_job 接手或 cancel_edit_job 取消")
         items=s["items"]
         if abort:
-            eligible=[x for x in items if x["status"] in ("locked","ready","staging","staged")]
+            eligible=[x for x in items if x["status"] in PREUPLOAD_STATES | {"locked","staged","preupload_blocked","registering"}]
             check(eligible,"无可自动释放的会话项，请查 edit_status，勿重复操作")
+            s["stage"]="abort"
+            save(s)
             with operation(s["org"],s["pid"]) as (_,run,_):
                 run(s,eligible,cancel)
             return report(s,"aborted" if all(x["status"] in DONE for x in items) else "attention")
         check(not s.get("draft_only"),"本会话只改不传，请保留本地稿并用 abort_edit 释放锁")
-        check(all(x["status"]=="ready" for x in items),"不是待编辑会话，先查 edit_status，不重复提交")
+        resume=can_resume(s)
+        check(resume or ("stage" not in s and all(x["status"]=="ready" for x in items)),
+              "不是可提交或可续传的会话，先查 edit_status，不重复提交")
         remarks={} if remarks is None else remarks
         check(isinstance(remarks,dict) and set(remarks)<={str(x["id"]) for x in items},
               "逐项说明请用文件行 ID 字符串作为键")
         for x in items:
-            x["remark"]=operation_log(remarks.get(str(x["id"]),remark))
+            value=remarks.get(str(x["id"]),remark)
+            if resume:
+                check(not value or operation_log(value)==x["remark"],"续传必须沿用原操作日志")
+            else:
+                x["remark"]=operation_log(value)
         with operation(s["org"],s["pid"]) as (a,run,checks):
             # Keep checks at both boundaries. Only the read-only whole-batch checks
             # coalesce directory pages. Stage, publish and readback use fresh rows.
@@ -383,9 +435,24 @@ def finish(session_id, *, abort=False, remark="", remarks=None, queue_job=""):
                 return run(s,items,partial(fn,origins=origins,checks=checks,**kw))
             if not step(inspect_draft,lookup=lookups(a,items)):
                 return report(s,"blocked")
-            if not step(stage) or not step(last_check,lookup=lookups(a,items)):
+            s["stage"]=PREUPLOAD
+            save(s)
+            for x in items:
+                if not run(s,[x],partial(stage,origins=origins,checks=checks)):
+                    retry=(x["status"]=="preupload_failed" and can_resume(s)
+                           and step(last_check,lookup=None))
+                    return report(s,"attention",retry=retry)
+            # Commit the no-replay boundary before the first registration request.
+            s["stage"]="register"
+            save(s)
+            if not step(register) or not step(last_check,lookup=lookups(a,items)):
                 return report(s,"attention")
+            s["stage"]="publish"
+            save(s)
             ok=step(publish)
+            if ok:
+                s["stage"]="completed"
+                save(s)
             return report(s,("completed" if ok else "attention"))
 
 
@@ -402,6 +469,15 @@ def status(session_id=""):
                 active.append(dict(session_id=s["session_id"],project=s["project"],queue_job=s.get("queue_job",""),pending=count))
         return dict(status="local",sessions=active)
     s=load(session_id)
+    if can_resume(s):
+        # Checkpoint data from a running worker must not invite another commit.
+        with exclusive(root()/session_id/"busy"):
+            return inspect_status(load(session_id))
+    return inspect_status(s)
+
+
+def inspect_status(s):
+    retry=can_resume(s)
     with documents.project(s["org"],s["pid"]) as a:
         check(s["account"]==a.h["crmId"] and s["user"]==a.h["userId"],"账号不匹配")
         for x in s["items"]:
@@ -409,6 +485,8 @@ def status(session_id=""):
                 r=a.file(x["parent"],x["id"])
                 st=control.live(a,r)
                 x.update(cloud_version=version(r),cloud_state=st["state"],matches_upload=matches(s,x,r))
+                if retry:
+                    retry=(same_lock(s,x,st) and base_identity(s,x).matches(r) and s["epoch"]==a.epoch)
                 if s["epoch"]!=a.epoch:
                     x["message"]="登录会话已变化，仅供核对"
                 elif x["status"] not in DONE:
@@ -419,8 +497,22 @@ def status(session_id=""):
                     elif not same_lock(s,x,st):
                         x["message"]="无法确认原蓝锁，请核对客户端，不要提交或解锁"
             except Exception as e:
+                retry=False
                 x.update(cloud_state="无法核实",message=type(e).__name__)
-    return report(s,"inspected")
+        if retry:
+            with ThreadPoolExecutor(1) as checks:
+                for x in s["items"]:
+                    try:
+                        row=guard(s,x,a,checks=checks)
+                        path=local(s,x)
+                        with path.open("rb") as f:
+                            check(hashlib.file_digest(f,"sha256").hexdigest()==x["digest"],"本地稿已变化，停止续传")
+                        if x["changed"]:
+                            upload_core.guard_upload(a,row,path)
+                    except Exception as exc:
+                        x["message"]=str(exc)[:180] if isinstance(exc,ValueError) else type(exc).__name__
+                        retry=False
+    return report(s,"inspected",retry=retry)
 
 
 def queue_recoverable(s):

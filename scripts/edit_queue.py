@@ -31,6 +31,9 @@ def database():
             message TEXT, notification TEXT, heartbeat REAL)""")
         db.execute("""CREATE TABLE IF NOT EXISTS options (
             job TEXT PRIMARY KEY, draft_only INTEGER, checked REAL, snapshot TEXT, tick INTEGER)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS queue_wake(
+            job TEXT PRIMARY KEY REFERENCES jobs(id), target TEXT, status TEXT NOT NULL,
+            event TEXT, sent_at REAL)""")
         yield db
 
 
@@ -66,6 +69,20 @@ def summary(r):
         d['next_action']='claim_edit_job'
     with database() as conn:
         opt=conn.execute("SELECT * FROM options WHERE job=?",(r['id'],)).fetchone()
+        route=conn.execute("SELECT status,event FROM queue_wake WHERE job=?",(r['id'],)).fetchone()
+    if route:
+        state=route["status"]
+        if state in ("unbound","armed") and r["state"] not in ("waiting","acquiring","held","available"):
+            state="skipped"
+        try:
+            online=0<=time.time()-(store.state_dir()/"ag-queue-wake.ready").stat().st_mtime<15
+        except OSError:
+            online=False
+        d["conversation_wake"]={"status":state,"event":route["event"],"online":online}
+        if not online and state=="armed":
+            d["wake_hint"]="未检测到 Antigravity 提醒服务心跳，请检查插件是否已加载并主动查看进度。"
+        if state=="unbound":
+            d["wake_hint"]="等待宿主绑定发起对话。请用 list_edit_jobs 复查，未绑定时请安排原对话跟进。"
     d.update(view="queue",logged_in=True,timeout=round(r["deadline"]-r["created"]) if r["deadline"] else 0,
              draft_only=bool(opt and opt["draft_only"]),tick=opt["tick"] if opt else 0,
              heartbeat_at=time.strftime("%H:%M:%S",time.localtime(r["heartbeat"])))
@@ -98,7 +115,7 @@ def launch(job):
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **flags)
 
 
-def start(files, mode='edit', timeout=10800, hold_seconds=600, draft_only=False):
+def start(files, mode='edit', timeout=10800, hold_seconds=600, draft_only=False, *, wake_origin=None):
     check(mode in MODES and type(timeout) is int and timeout>=0 and
           type(hold_seconds) is int and hold_seconds>0, '等待秒数须非负，保留秒数须为正整数')
     check(not draft_only or mode=='edit','只改不传限 Agent 编辑模式')
@@ -130,6 +147,10 @@ def start(files, mode='edit', timeout=10800, hold_seconds=600, draft_only=False)
                    (job,owner,mode,'waiting',json.dumps(targets),now,now+timeout if timeout else 0,
                     hold_seconds,0,'','','pending',now))
         db.execute("INSERT INTO options VALUES(?,?,?,'',0)",(job,int(draft_only),now))
+        if wake_origin is not None:
+            # Only newly enrolled jobs can trigger the optional host adapter.
+            db.execute("INSERT INTO queue_wake(job,target,status) VALUES(?,?,?)",
+                       (job,wake_origin or None,"armed" if wake_origin else "unbound"))
         db.commit()
         try:
             launch(job)

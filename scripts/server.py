@@ -388,9 +388,9 @@ def wait_edit(files:Annotated[list[str],Field(min_length=1,description="同项�
               timeout:Annotated[int,Field(ge=0,description="等待秒数，0 无限，随时可以取消。")]=10800,
               hold_seconds:Annotated[int,Field(gt=0,description="取锁后等待接手的秒数，超时尝试安全释放；接手后不计时。")]=600,
               draft_only:Annotated[bool,Field(description="用户只要改稿不上传时设 true，禁止会话提交，完成后 abort_edit 释放锁。")]=False)->dict[str,Any]:
-    """仅用户要求等待时登记后台任务。默认等3小时。先向用户报告进度和可调选项。edit 模式立即 prepare_edit_draft 并并行预改。后台每半小时复核，唤醒对话依赖宿主。收到通知先查 list_edit_jobs，held 须 claim_edit_job，勿重复排队。详见 rongda_help(topic='queue')。"""
+    """仅用户要求等待时登记后台任务。默认等3小时。先向用户报告进度和可调选项。edit 模式立即 prepare_edit_draft 并并行预改。后台每半小时复核。Antigravity 用 list_edit_jobs 核对 conversation_wake 绑定和 online 心跳，notification 仅桌面通知。到位后立即 list_edit_jobs 核对，edit 且 held 时立即 claim_edit_job 接手改稿，勿重复排队。详见 rongda_help(topic='queue')。"""
     import edit_queue
-    result=edit_queue.start(files,mode,timeout,hold_seconds,draft_only)
+    result=edit_queue.start(files,mode,timeout,hold_seconds,draft_only,**host_antigravity.queue_options(app))
     return dict(result,monitor=True)
 
 
@@ -444,7 +444,7 @@ def begin_edit(files:Annotated[list[str], Field(min_length=1,description="同项
 
 @app.tool(annotations=write,title="荣大 · 提交编辑",meta=UI)
 def commit_edit(session_id:EditID,remark:Remark="",remarks:Annotated[dict[str,Remark]|None,Field(description="可选，每份文件行 id 字符串对应各自的操作日志，优先于统一 remark。")]=None,brief:BriefReceipt=False)->dict[str,Any]:
-    """用户已要求回传且所有副本均保存关闭后调用一次。整个会话持锁预传，核对后解锁并立即提交。未改文件仅解锁。逐项看 verified/unchanged，其他状态查 edit_status，禁止重放。"""
+    """用户已要求回传且所有副本均保存关闭后调用一次。持锁逐份预传，网络中断自动重试两次。逐项看 verified/unchanged。中断查 edit_status，仅 stage=preupload_cos 且 safe_to_retry=true 可用原 session_id 续传未完成文件，沿用原稿和日志。登记、解锁或提交结果不明禁止重放。"""
     import edits
     return present(edits.finish(session_id,remark=remark,remarks=remarks),brief,outlines.receipt)
 
@@ -458,7 +458,7 @@ def abort_edit(session_id:EditID)->dict[str,Any]:
 
 @app.tool(annotations=read,title="荣大 · 核对编辑会话")
 def edit_status(session_id:EditID="")->dict[str,Any]:
-    """不传编号时列出当前账号本机未完结会话。传编号只读核对各项版本、锁和提交结果。不会重新提交或解锁。"""
+    """不传编号时列出当前账号本机未完结会话。传编号核对各项版本、锁和提交结果。仅 stage=preupload_cos 且 safe_to_retry=true 表示可用原会话续传。不会重新提交或解锁。"""
     import edits
     return edits.status(session_id)
 

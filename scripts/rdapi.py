@@ -142,7 +142,44 @@ def operation_log(remark, *, new=False):
     return text or ("新增文件" if new else "上传修订稿")
 
 
-def stage(a,path,source):
+class PreuploadInterrupted(RuntimeError):
+    """A transport failure before any Rongda file registration."""
+
+
+def transient_cos_error(exc):
+    import ssl
+    from http.client import RemoteDisconnected
+    import re
+
+    if isinstance(exc, (UploadBlocked, ssl.SSLCertVerificationError)):
+        return False
+    # The COS SDK may preserve only the string form of the requests exception.
+    detail = str(exc)
+    if re.search(r'certificate.verify.failed|hostname mismatch|self.signed certificate', detail, re.I):
+        return False
+    if isinstance(exc, (PreuploadInterrupted, TimeoutError, RemoteDisconnected,
+                        ConnectionResetError, BrokenPipeError, ssl.SSLError,
+                        httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)):
+        return True
+    if type(exc).__name__ not in ('CosClientError', 'SSLError', 'ConnectionError',
+                                   'ReadTimeout', 'ConnectTimeout', 'Timeout', 'RuntimeError'):
+        return False
+    return bool(re.search(r'SSLV3_ALERT_BAD_RECORD_MAC|SSLError|RemoteDisconnected|'
+                          r'ConnectionResetError|Connection reset|ReadError|ReadTimeout|'
+                          r'ConnectTimeout|TimeoutError|timed out|broken pipe|remote end closed',
+                          type(exc).__name__ + ' ' + detail, re.I))
+
+
+def stage(a,path,source,single_attempt=False):
+    if single_attempt:
+        # By default CosS3Client instances share an SDK-wide pool.
+        import requests
+        with requests.Session() as session:
+            return _stage(a,path,source,session)
+    return _stage(a,path,source,None)
+
+
+def _stage(a,path,source,session):
     import crcmod
     crc = crcmod.Crc(0x142F0E1EBA9EA3693, initCrc=0, rev=True, xorOut=0xffffffffffffffff)
     from qcloud_cos import CosConfig,CosS3Client
@@ -156,7 +193,7 @@ def stage(a,path,source):
         check(domain.endswith(('.myqcloud.com','.rongdasoft.com')),'未知上传域名')
         key=a.post('/rfs/getStsUploadPath',params={'fileType':path.suffix[1:].lower(),'token':a.h['token']})['path']
         cfg=CosConfig(Region=m['region'],SecretId=m['accessKeyId'],SecretKey=m['accessKeySecret'],Token=m['securityToken'],Scheme='https',Domain=domain,Timeout=60)
-        client=CosS3Client(cfg)
+        client=CosS3Client(cfg, retry=0, session=session) if session is not None else CosS3Client(cfg)
         ref=dict(Bucket=m['bucketName'],Key=key)
         uid=client.create_multipart_upload(**ref)['UploadId']
         try:
@@ -181,6 +218,8 @@ def stage(a,path,source):
     except Exception as e:
         import re
         issues=re.findall('SSLError|RemoteDisconnected|ConnectionError|Timeout|ConnectionResetError|TypeError|OSError|ProxyError|CERTIFICATE_VERIFY_FAILED|SSLV3_ALERT_BAD_RECORD_MAC|ReadError|ValueError|InvalidArgument',str(e))
+        if session is not None and transient_cos_error(e):
+            raise PreuploadInterrupted("COS 预传连接中断 " + (issues[0] if issues else type(e).__name__)) from None
         raise RuntimeError(str(issues)+' COS 上传未完成 '+type(e).__name__+' '+str(getattr(e,'get_error_code',lambda:'' )())) from None
 
 
