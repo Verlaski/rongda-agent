@@ -14,14 +14,14 @@
 
 <div align="center">
 
-[![下载 Rongda Agent v1.5.19](https://img.shields.io/badge/下载-v1.5.19-1665D8?style=for-the-badge&logo=github)](https://github.com/Verlaski/rongda-agent/releases/download/v1.5.19/rongda-agent-1.5.19.zip)
+[![下载 Rongda Agent v1.5.21](https://img.shields.io/badge/下载-v1.5.21-1665D8?style=for-the-badge&logo=github)](https://github.com/Verlaski/rongda-agent/releases/download/v1.5.21/rongda-agent-1.5.21.zip)
 [![License Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-2563EB?style=for-the-badge)](./LICENSE)
 ![Python 3.11 / 3.12](https://img.shields.io/badge/Python-3.11%20%7C%203.12-3776AB?style=for-the-badge&logo=python&logoColor=white)
 ![Windows 和 macOS](https://img.shields.io/badge/Windows-macOS-087F79?style=for-the-badge)
 
 </div>
 
-[开始使用](#开始使用) · [本次更新](https://github.com/Verlaski/rongda-agent/releases/tag/v1.5.19) · [客户端功能对照](./docs/USER_GUIDE.md#客户端功能对照) · [终端安装](#终端安装)
+[开始使用](#开始使用) · [本次更新](https://github.com/Verlaski/rongda-agent/releases/tag/v1.5.21) · [客户端功能对照](./docs/USER_GUIDE.md#客户端功能对照) · [终端安装](#终端安装)
 
 ## 让 AI 助手帮你安装
 
@@ -33,13 +33,13 @@
 
 **正在执行安装的 AI 助手，请先阅读 [INSTALL.md](./INSTALL.md)。** [机器可读清单](./install-manifest.json) 列出了可选宿主。通用包自动完成核心自检。Kimi Work 需要在个人插件页完成启用。
 
-## v1.5.19 更新
+## v1.5.21 更新
 
-**多份修订稿一起回传时，断网后可以接着传。** 助手持锁逐份预传。连接中断时自动换连接重试，已传好的文件保留进度。恢复后，助手先核对原稿、版本和编辑锁，再继续传剩余文件。
+**回传修订稿时自动补传。** 遇到临时断链，助手换连接重试，仍传不上的文件留到批末再试一轮。已经通过预传的文件会保留进度。
 
-Antigravity 插件支持排队到位后提醒原对话。重新加载插件后，对新发起的排队任务生效。桌面通知与会话提醒分别显示状态。
+全部修订稿预传完成后才开始登记。若登记、解锁或写入新版本的结果不明，助手会停下并提示人工核对。
 
-[查看更新说明和界面示例](./CHANGELOG.md) · [下载 v1.5.19](https://github.com/Verlaski/rongda-agent/releases/tag/v1.5.19)
+[查看更新说明和界面示例](./CHANGELOG.md) · [下载 v1.5.21](https://github.com/Verlaski/rongda-agent/releases/tag/v1.5.21)
 
 ## 关于 Rongda Agent
 
@@ -111,19 +111,19 @@ Agent 可以读取当前版本及历史版本的文档内容，查询各版本�
 
 此外，Agent 还可以完成新建目录、重命名、移动文件、手动锁定与解锁、文件收藏、设置更新提醒、历史版本还原及回收站恢复等操作。
 
-**上传前如何把关？** 明确要求上传且目标清楚时，检查通过即提交。如果只想核对清单，可以要求“仅预检”。普通上传遇到锁定、版本变化或同名冲突会停止。操作日志可逐份填写，最多 50 字，不支持表情等扩展字符。
+**上传前如何把关？** 明确要求上传且目标清楚时，检查通过即提交。如果只想核对清单，可以要求“仅预检”。普通上传遇到锁定、版本变化或同名冲突会停止。操作日志可逐份填写，建议 8～12 字，最多 14 字，不支持表情等扩展字符。
 
 **手动锁定和本地编辑有什么区别？** 手动锁定只限制文件修改，不会下载原稿。使用本地编辑时，工具管理这次编辑所用的锁。手动解锁不能代替结束本地编辑。同一账号也能在桌面端接手，建议同一份原件只交给一端修改。
 
 ## 开始使用
 
-1. **安装**　下载 [Windows 和 macOS 通用安装包](https://github.com/Verlaski/rongda-agent/releases/download/v1.5.19/rongda-agent-1.5.19.zip)，解压后按[终端安装](#终端安装)运行一次安装器，重新加载 AI 助手的荣大连接器。
+1. **安装**　下载 [Windows 和 macOS 通用安装包](https://github.com/Verlaski/rongda-agent/releases/download/v1.5.21/rongda-agent-1.5.21.zip)，解压后按[终端安装](#终端安装)运行一次安装器，重新加载 AI 助手的荣大连接器。
 2. **登录**　在对话里输入“登录荣大”，如果登录卡片已收起，点「展开」显示二维码，再用荣大智慧云 App 扫码并在手机上确认。已登录时可直接使用。
 3. **选择文件**　回复“已登录”查看有权限访问的组织和项目。可从目录选择文件，也可直接提供文件地址。支持交互卡片的助手会在对话中展示操作结果。
 
 **已有用户升级**　对 AI 助手说“把荣大 Agent 更新到最新正式版”。完成后重载荣大连接器并打开新对话。若有正在进行的编辑或排队任务，请先完成或取消。
 
-[查看完整用户指南](./docs/USER_GUIDE.md) · [查看 v1.5.19 更新说明](https://github.com/Verlaski/rongda-agent/releases/tag/v1.5.19)
+[查看完整用户指南](./docs/USER_GUIDE.md) · [查看 v1.5.21 更新说明](https://github.com/Verlaski/rongda-agent/releases/tag/v1.5.21)
 
 <sub>独立开发的第三方工具，非荣大官方出品。访问范围以当前登录账号的权限为准。</sub>
 

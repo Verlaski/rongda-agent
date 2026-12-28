@@ -1,6 +1,12 @@
 """Argparse surface for the native document services."""
 
-from doc_contract import ACTIONS, TYPES
+from doc_contract import ACTIONS, TYPES, OPERATION_LOG_LIMIT
+
+
+def receipt_flags(cmd):
+    flags=cmd.add_mutually_exclusive_group()
+    flags.add_argument("--brief",action="store_true",default=None,help="精简成功回执，多份默认开启")
+    flags.add_argument("--full",action="store_false",dest="brief",default=None,help="保留完整成功回执")
 
 RECORDS = ("activity", "notes", "shares", "recycle", "favorites")
 FILE_QUERIES = ("stat", "locate", "activity", "notes", "shares")
@@ -37,7 +43,7 @@ def register(commands):
             scope(cmd)
         if op == "upload":
             cmd.add_argument("--submit",action="store_true",help="自动预检通过即上传")
-            cmd.add_argument("--remark",default="",help="文件版本操作日志正文，最多 50 字，目录上传共用")
+            cmd.add_argument("--remark",default="",help=f"操作日志建议 8～12 字，最多 {OPERATION_LOG_LIMIT} 字，目录上传共用")
         if op == "search":
             cmd.add_argument("name", nargs="?", default="", help="文件名关键词")
             for flag, desc in [
@@ -92,7 +98,7 @@ def register(commands):
             )
     batch = commands.add_parser("upload-many",help="同项目多文件统一预检，通过后用 --submit 并行上传")
     scope(batch)
-    batch.add_argument("--brief",action="store_true",help="只精简成功回执，完整保留异常")
+    receipt_flags(batch)
     batch.add_argument("--submit",action="store_true",help="整批检查通过即上传")
     batch.add_argument("manifest",help="JSON 数组或 @本机清单路径，每项 local_file 加 target_folder 或 file_address")
     cmd = commands.add_parser("readonly")
@@ -110,7 +116,7 @@ def register(commands):
             "addresses", nargs="+", help="同一项目下带版本的完整 rongda:// 文件地址，每份文件只传一次"
         )
         if download:
-            cmd.add_argument("--brief", action="store_true",help="成功返回目录和各文件相对路径")
+            receipt_flags(cmd)
             cmd.add_argument("--background", action="store_true", help="转入后台并返回 job_id。需立即使用文件时省略。")
             cmd.add_argument("--dest", default="")
     cmd = commands.add_parser("jobs")

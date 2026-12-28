@@ -166,6 +166,7 @@ def create_dir(api, parent, name):
 
 def manifest(local):
     p = Path(local)
+    upload_core.standalone_draft(p)
     check(
         p.is_absolute()
         and p.name
@@ -532,6 +533,11 @@ def build(api, args):
 def prepare(org, pid, action, entry_id=0, target_folder=0, value="", channel=CHANNEL, remark="", *, submit=False, reservation=None):
     nonce = reservation or reserve(channel)
     check(not submit or action in ("upload","upload-many"),"只有上传可直接提交")
+    if action=="upload":
+        try:
+            upload_core.standalone_draft(value)
+        except UploadBlocked as exc:
+            return dict(exc.details)
     args = dict(
         action=action, entry_id=entry_id, target_folder=target_folder, value=value,remark=remark
     )

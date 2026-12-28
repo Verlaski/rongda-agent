@@ -54,11 +54,13 @@ def states(a,ids):
         out[i]=dict(pick(d,'lockState','lockType','lockUserId','auditStatus'),state=state)
     return out
 
-def live(a,r):
-    s=states(a,[r['id']])[r['id']]
+def live(a,r,checked=None):
+    s=dict(checked) if checked is not None and "lockState" in checked else states(a,[r['id']])[r['id']]
     if s.get('lockState'):
         detail=a.post('/doc/lock/doc/getDocLockInfo',dict(docId=r['docId'],catalogSource='')) or {}
         if detail.get('lockType') is not None:check(s.get('lockType')==detail['lockType'],'锁状态正在改变，请刷新')
+        if detail.get('userId') and s.get('lockUserId'):
+            check(str(detail['userId'])==str(s['lockUserId']),'锁定人已变化，请刷新')
         s.update(pick(detail,'userName','lockTime'))
         if detail.get('userId') and not s.get('lockUserId'):s['lockUserId']=detail['userId']
     return s
@@ -111,6 +113,11 @@ def proposal(url,local_file,remark='',*,submit=False,channel=None,publish=None):
     path=Path(local_file)
     check(path.is_absolute(),'请传入本地绝对路径')
     path=path.resolve(strict=True)
+    from upload_core import standalone_draft
+    try:
+        standalone_draft(path)
+    except UploadBlocked as exc:
+        return dict(exc.details,address=url,local_file=str(path))
     org_id,pid,parent,fid,name,ver=parse_address(url)
     a=API(org_id,pid)
     try:

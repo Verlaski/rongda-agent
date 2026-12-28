@@ -439,3 +439,56 @@ def readonly_copy(file_address, historical_version=""):
     )
     Path(result["file"]).chmod(0o400)
     return dict(result, read_only=True)
+
+
+def file_status_batch(addresses, *, panel=panel):
+    """实时核对同项目文件。源地址中的版本仅用于比对。"""
+    from collections import Counter
+    from concurrent.futures import ThreadPoolExecutor
+    import documents
+    from upload_core import PhaseLookups, FileIdentity
+
+    check(isinstance(addresses,list) and addresses, "请传入同项目文件地址列表")
+    requested = {}
+    for url in addresses:
+        requested.setdefault(parse_address(url),url)
+    org, pid = next(iter(requested))[:2]
+    check(all(t[:2]==(org,pid) for t in requested),"不同项目请分批查状态")
+    targets = {}
+    for _,_,parent,fid,_,_ in requested:
+        targets.setdefault(parent,set()).add(fid)
+    with documents.project(org,pid) as api, ThreadPoolExecutor(4) as pool:
+        lookup = PhaseLookups(api,targets)
+        ids = list(dict.fromkeys(t[3] for t in requested))
+        locks = {}
+        for offset in range(0,len(ids),100):
+            documents.verify(api)
+            locks.update(states(api,ids[offset:offset+100]))
+
+        def inspect(target):
+            _,_,parent,fid,name,expected = target
+            item = dict(id=fid,parent=parent,name=name,address=requested[target])
+            try:
+                row = lookup.file(parent,fid)
+                identity = FileIdentity(pid,parent,fid,row.get("docId"),name,expected,org=org)
+                check(identity.same_file(row) and row.get("docName")==name,
+                      "文件已改名、移动或不属于该项目，请重新定位")
+                current = label(row)
+                item.update(version=current,version_changed=expected!=current)
+                st = lookup.once(("lock",fid),lambda:live(api,row,locks.get(fid)))
+                state = st["state"]
+                item.update(state=state,status="available" if state=="未锁定" else
+                            "unknown" if state=="状态未知" else "occupied",
+                            **pick(st,"userName","lockTime","lockType","auditStatus"))
+            except Exception as exc:
+                item.update(status="unknown",state="状态未知",
+                            message=str(exc)[:150] if isinstance(exc,ValueError) else type(exc).__name__)
+            return item
+
+        items = list(pool.map(inspect,requested))
+        documents.verify(api)
+    counts = Counter(row["status"] for row in items)
+    return panel("status_batch",org_id=org,project_id=pid,items=items,
+                 status="partial" if counts["unknown"] else "complete",
+                 summary=dict(total=len(items),available=counts["available"],occupied=counts["occupied"],
+                              unknown=counts["unknown"],duplicates=len(addresses)-len(items)))

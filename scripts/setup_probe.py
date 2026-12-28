@@ -11,7 +11,7 @@ MIME = "text/html;profile=mcp-app"
 AUX = "com.google.antigravity/ui"
 PANEL = "open_rongda_panel"
 REQUIRED = {"rongda_help", "whoami", "list_documents", "list_versions", "read_document",
-            "download_selection", "prepare_upload_batch", "begin_edit", "commit_edit", "abort_edit"}
+            "file_status_batch", "download_selection", "prepare_upload_batch", "begin_edit", "commit_edit", "abort_edit"}
 CLI_MODULES = {"httpx", "qrcode", "PIL", "docx", "openpyxl", "pypdf", "qcloud_cos", "crcmod",
                "win32cred", "win32crypt", "win32com", "win32event", "keyring"}
 

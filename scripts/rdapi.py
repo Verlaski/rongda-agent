@@ -3,6 +3,7 @@ import platform_store as store
 from pathlib import Path
 import httpx,auth,logging,tempfile
 import upload_core
+from doc_contract import OPERATION_LOG_LIMIT
 from urllib.parse import urlsplit,urljoin
 logging.getLogger('httpx').setLevel(logging.WARNING)
 logging.getLogger('httpcore').setLevel(logging.WARNING)
@@ -36,10 +37,10 @@ class API:
             if isinstance(result,dict):result=result.get('userId') or result.get('id')
             check(result,'未解析组织用户编号')
             self.h['userId']=str(result)
-    def post(self,path,data=None,params=None,**kw):
+    def post(self,path,data=None,params=None,*,_single_request=False,**kw):
         payload=dict(data=data or {},**kw)
         for k in ('token','loginType','userId','projectId','orgId','crmId'):payload.setdefault(k,self.h[k])
-        attempts=3 if path in ('/rfs/getStsUploadPath','/rfs/downloadOuterNet','/rfs/downloadOuterNetByDocId','/global/org/v420/getOrgInfosByCrmId','/sys/getUserId','/info/project/getProjectIdAndNameList','/doc/project/auditAndLockDocStatus','/doc/project/docStatus','/doc/project/query','/doc/project/get','/doc/project/v355/getDocVersionList','/doc/validateFilePermByUserId') else 1
+        attempts=3 if not _single_request and path in ('/rfs/getStsUploadPath','/rfs/downloadOuterNet','/rfs/downloadOuterNetByDocId','/global/org/v420/getOrgInfosByCrmId','/sys/getUserId','/info/project/getProjectIdAndNameList','/doc/project/auditAndLockDocStatus','/doc/project/docStatus','/doc/project/query','/doc/project/get','/doc/project/v355/getDocVersionList','/doc/validateFilePermByUserId') else 1
         for attempt in range(attempts):
           try:
             resp=self.client.post(auth.BASE+path,headers=self.h,json=payload,params=params,timeout=30)
@@ -125,7 +126,6 @@ class UploadBlocked(ValueError):
                             message=message, **details)
 
 
-OPERATION_LOG_LIMIT = 50
 OPERATION_LOG_PATTERN = r"^[\u0000-\uFFFF]*$"
 
 
@@ -136,38 +136,118 @@ def operation_log(remark, *, new=False):
     text = re.sub(r"^(?:【Rongda[- ](?:CLI|MCP)】\s*)+", "", text, flags=re.I)
     units = len(text.encode("utf-16-le", errors="surrogatepass")) // 2
     check(units <= OPERATION_LOG_LIMIT,
-          f"操作日志超过 {OPERATION_LOG_LIMIT} 字（当前 {units}，部分表情计 2 字），请精简后重新预检")
+          f"操作日志超过 {OPERATION_LOG_LIMIT} 字（当前 {units}，部分表情计 2 字），请精简为 8～12 字后重新预检")
     check(all(ord(c) <= 65535 and not 0xD800 <= ord(c) <= 0xDFFF for c in text),
           "操作日志含荣大可能拒绝的扩展字符，请改用普通文字和标点，勿用表情")
     return text or ("新增文件" if new else "上传修订稿")
 
 
-class PreuploadInterrupted(RuntimeError):
-    """A transport failure before any Rongda file registration."""
+class PreuploadError(RuntimeError):
+    """Only allowlisted diagnostics cross the SDK boundary."""
+
+    def __init__(self, issue):
+        if isinstance(issue, str):
+            issue = dict(error_type=type(self).__name__, error_stage="cos",
+                         error_detail="COS 请求中断", retryable=isinstance(self,PreuploadInterrupted))
+        self.issue = issue
+        super().__init__(f"{issue['error_stage']} · {issue['error_type']} · {issue['error_detail']}")
+
+
+class PreuploadInterrupted(PreuploadError):
+    """A transient failure before any Rongda registration."""
+
+
+# Some SDK versions stringify requests exceptions. Never store the raw message:
+# it can contain temporary credentials, object names or a signed URL.
+_TRANSPORT_ERRORS = (
+    ("SSLCertVerificationError", r"certificate.verify.failed|hostname mismatch|self.signed certificate|certificateerror", "TLS 证书校验失败", False),
+    ("ProxyError", r"proxy authentication required|407 proxy", "代理身份验证失败", False),
+    ("ProxyError", r"proxyerror|cannot connect to proxy|tunnel connection failed", "代理连接中断", True),
+    ("SSLEOFError", r"ssleoferror|unexpected.eof.while.reading|eof occurred in violation", "TLS 对端提前关闭连接", True),
+    ("SSLError", r"bad.record.mac", "TLS 记录校验失败", True),
+    ("RemoteDisconnected", r"remotedisconnected|remote end closed", "对端关闭连接，未返回响应", True),
+    ("RemoteProtocolError", r"remoteprotocolerror|incompleteread|chunkedencodingerror", "对端响应不完整", True),
+    ("ReadTimeout", r"readtimeout|read timed out", "读取响应超时", True),
+    ("ConnectTimeout", r"connecttimeout|connection timed out", "建立连接超时", True),
+    ("WriteTimeout", r"writetimeout|write timed out", "发送请求超时", True),
+    ("ConnectionResetError", r"connectionreseterror|connection reset|winerror 10054", "连接被重置", True),
+    ("BrokenPipeError", r"brokenpipeerror|broken pipe", "发送时连接已断开", True),
+    ("SSLError", r"sslerror|tlsv1.alert", "TLS 连接异常", True),
+    ("TimeoutError", r"timeout|timed out", "网络请求超时", True),
+    ("ConnectionError", r"connectionerror|connectionabortederror|connecterror|readerror|writeerror|networkerror", "网络连接中断", True),
+)
+_COS_CODES = {"ExpiredToken","TokenExpired","RequestExpired","AccessDenied","InvalidAccessKeyId",
+              "SignatureDoesNotMatch","InvalidToken","SlowDown","RequestTimeout","InternalError",
+              "ServiceUnavailable","NoSuchBucket","NoSuchUpload","InvalidArgument","InvalidPart"}
+
+
+def cos_issue(exc, stage="cos", part=None):
+    import re
+    if isinstance(exc,PreuploadError):
+        return exc.issue.copy()
+    result=dict(error_stage=stage,error_type=type(exc).__name__,retryable=False,
+                error_detail="预传未完成，请核对服务或本地文件")
+    if part is not None:
+        result["part_number"]=part
+    if isinstance(exc,UploadBlocked):
+        if exc.details.get("reason")=="CRC64_MISMATCH":
+            result.update(error_type="CRC64_MISMATCH",error_detail="COS 完整文件校验失败")
+        return result
+    if isinstance(exc,ValueError) or stage=="read_snapshot":
+        if stage=="credentials":
+            result.update(error_detail="临时授权不可用或返回数据无效")
+        elif stage=="read_snapshot":
+            result.update(error_detail="本地预传副本读取失败")
+        elif stage=="object_path":
+            result.update(error_detail="服务未返回有效的临时对象路径")
+        return result
+    chain=[]
+    current=exc
+    while current is not None and current not in chain and len(chain)<8:
+        chain.append(current)
+        # API.post wraps the original transport exception using 'from None'.
+        current=current.__cause__ or current.__context__
+    for item in chain:
+        status=getattr(getattr(item,"response",None),"status_code",None)
+        code=None
+        if hasattr(item,"get_status_code"):
+            status=item.get_status_code()
+            try:
+                code=item.get_error_code()
+            except (AttributeError,KeyError,TypeError):
+                pass
+        if re.fullmatch(r"[1-5][0-9]{2}",str(status)):
+            status=int(status)
+            retry=status in (408,429,500,502,503,504)
+            detail=f"HTTP {status}"
+            if isinstance(code,str) and code in _COS_CODES:
+                result["cos_code"]=code
+                detail+=" "+code
+            if code in ("ExpiredToken","TokenExpired","RequestExpired") and status in (400,401,403):
+                retry=True
+                detail+="，临时凭证已过期"
+            elif status in (401,403,407):
+                detail+="，授权被拒绝" if status!=407 else "，代理身份验证失败"
+            result.update(error_type=type(item).__name__,http_status=status,error_detail=detail,retryable=retry)
+            return result
+    # Class names are preferred. Only transport exceptions need message parsing;
+    # a business error mentioning e.g. "timeout" must not initiate a retry.
+    if not any(isinstance(item,(OSError,httpx.TransportError,PreuploadInterrupted)) or
+               type(item).__name__ in ("CosClientError","ProtocolError","MaxRetryError")
+               for item in chain):
+        return result
+    text=" ".join(type(item).__name__+" "+str(item) for item in chain)
+    for kind,pattern,detail,retry in _TRANSPORT_ERRORS:
+        if re.search(pattern,text,re.I):
+            result.update(error_type=kind,error_detail=detail,retryable=retry)
+            return result
+    if stage=="credentials":
+        result.update(error_detail="临时授权请求失败")
+    return result
 
 
 def transient_cos_error(exc):
-    import ssl
-    from http.client import RemoteDisconnected
-    import re
-
-    if isinstance(exc, (UploadBlocked, ssl.SSLCertVerificationError)):
-        return False
-    # The COS SDK may preserve only the string form of the requests exception.
-    detail = str(exc)
-    if re.search(r'certificate.verify.failed|hostname mismatch|self.signed certificate', detail, re.I):
-        return False
-    if isinstance(exc, (PreuploadInterrupted, TimeoutError, RemoteDisconnected,
-                        ConnectionResetError, BrokenPipeError, ssl.SSLError,
-                        httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)):
-        return True
-    if type(exc).__name__ not in ('CosClientError', 'SSLError', 'ConnectionError',
-                                   'ReadTimeout', 'ConnectTimeout', 'Timeout', 'RuntimeError'):
-        return False
-    return bool(re.search(r'SSLV3_ALERT_BAD_RECORD_MAC|SSLError|RemoteDisconnected|'
-                          r'ConnectionResetError|Connection reset|ReadError|ReadTimeout|'
-                          r'ConnectTimeout|TimeoutError|timed out|broken pipe|remote end closed',
-                          type(exc).__name__ + ' ' + detail, re.I))
+    return cos_issue(exc)["retryable"]
 
 
 def stage(a,path,source,single_attempt=False):
@@ -181,46 +261,71 @@ def stage(a,path,source,single_attempt=False):
 
 def _stage(a,path,source,session):
     import crcmod
-    crc = crcmod.Crc(0x142F0E1EBA9EA3693, initCrc=0, rev=True, xorOut=0xffffffffffffffff)
     from qcloud_cos import CosConfig,CosS3Client
     logging.getLogger('qcloud_cos').setLevel(logging.CRITICAL)
+    phase="credentials"
+    part=None
     try:
         response=a.client.post(auth.BASE+'/rfs/cos/uploadOuterNetSts',headers=a.h,json={'token':a.h['token']},timeout=30)
+        response.raise_for_status()
         m=response.json()
         check(m.get('code')==0,'未获取荣大 COS 授权')
         m=m['data']
         domain=m['uploadDomain']
         check(domain.endswith(('.myqcloud.com','.rongdasoft.com')),'未知上传域名')
-        key=a.post('/rfs/getStsUploadPath',params={'fileType':path.suffix[1:].lower(),'token':a.h['token']})['path']
+        phase="object_path"
+        key=a.post('/rfs/getStsUploadPath',params={'fileType':path.suffix[1:].lower(),'token':a.h['token']},
+                   _single_request=session is not None)['path']
+        phase="cos_client"
         cfg=CosConfig(Region=m['region'],SecretId=m['accessKeyId'],SecretKey=m['accessKeySecret'],Token=m['securityToken'],Scheme='https',Domain=domain,Timeout=60)
         client=CosS3Client(cfg, retry=0, session=session) if session is not None else CosS3Client(cfg)
         ref=dict(Bucket=m['bucketName'],Key=key)
-        uid=client.create_multipart_upload(**ref)['UploadId']
-        try:
-            parts=[]
-            while block:=source.read(10*1024*1024):
-                crc.update(block)
-                n=len(parts)+1
-                item=client.upload_part(**ref,UploadId=uid,PartNumber=n,Body=block,EnableMD5=True)
-                parts.append(dict(PartNumber=n,ETag=item['ETag']))
-            completed=client.complete_multipart_upload(**ref,UploadId=uid,MultipartUpload={'Part':parts})
-        except Exception:
-            try:client.abort_multipart_upload(**ref,UploadId=uid)
-            except Exception:pass
-            raise
-
-        remote = completed.get("x-cos-hash-crc64ecma")
-        if remote is not None and str(remote) != str(crc.crcValue):
+        crc=crcmod.Crc(0x142F0E1EBA9EA3693,initCrc=0,rev=True,xorOut=0xffffffffffffffff)
+        chunk=10*1024*1024
+        # Edit snapshots are private seekable files. A one-part upload needs only one PUT.
+        if session is not None:
+            size=source.seek(0,2)
+            source.seek(0)
+        if session is not None and size<=chunk:
+            phase="read_snapshot"
+            data=source.read()
+            check(len(data)==size and size>0,"预传副本读取不完整")
+            crc.update(data)
+            phase="put_object"
+            completed=client.put_object(**ref,Body=data,EnableMD5=True)
+        else:
+            phase="create_multipart_upload"
+            uid=client.create_multipart_upload(**ref)['UploadId']
+            try:
+                parts=[]
+                while True:
+                    phase="read_snapshot"
+                    block=source.read(chunk)
+                    if not block:
+                        break
+                    crc.update(block)
+                    part=len(parts)+1
+                    phase="upload_part"
+                    item=client.upload_part(**ref,UploadId=uid,PartNumber=part,Body=block,EnableMD5=True)
+                    parts.append(dict(PartNumber=part,ETag=item['ETag']))
+                part=None
+                phase="complete_multipart_upload"
+                completed=client.complete_multipart_upload(**ref,UploadId=uid,MultipartUpload={'Part':parts})
+            except Exception:
+                try:client.abort_multipart_upload(**ref,UploadId=uid)
+                except Exception:pass
+                raise
+        phase="verify_crc64"
+        remote=completed.get("x-cos-hash-crc64ecma")
+        if remote is not None and str(remote)!=str(crc.crcValue):
             raise UploadBlocked("CRC64_MISMATCH","COS 完整文件 CRC64 不匹配，未登记荣大版本")
         return key, "verified" if remote is not None else "unavailable"
     except UploadBlocked:
         raise
-    except Exception as e:
-        import re
-        issues=re.findall('SSLError|RemoteDisconnected|ConnectionError|Timeout|ConnectionResetError|TypeError|OSError|ProxyError|CERTIFICATE_VERIFY_FAILED|SSLV3_ALERT_BAD_RECORD_MAC|ReadError|ValueError|InvalidArgument',str(e))
-        if session is not None and transient_cos_error(e):
-            raise PreuploadInterrupted("COS 预传连接中断 " + (issues[0] if issues else type(e).__name__)) from None
-        raise RuntimeError(str(issues)+' COS 上传未完成 '+type(e).__name__+' '+str(getattr(e,'get_error_code',lambda:'' )())) from None
+    except Exception as exc:
+        issue=cos_issue(exc,phase,part)
+        error=PreuploadInterrupted if issue["retryable"] else PreuploadError
+        raise error(issue) from None
 
 
 def upload(a,parent,file_id,expected_name,expected_version,local_file,commit,
@@ -230,6 +335,7 @@ def upload(a,parent,file_id,expected_name,expected_version,local_file,commit,
     remark=operation_log(remark)
     p=Path(local_file)
     check(p.is_absolute() and p.is_file() and p.stat().st_size,'本地文件无效')
+    upload_core.standalone_draft(p)
     check(p.suffix and p.suffix.lower()==Path(expected_name).suffix.lower(),'扩展名不匹配')
     r=row if row is not None else a.file(parent,file_id)
     if commit:

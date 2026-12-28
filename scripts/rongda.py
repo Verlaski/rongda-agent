@@ -5,6 +5,8 @@ import json
 import platform_store as store
 from pathlib import Path
 import sys
+from doc_contract import workflow, OPERATION_LOG_LIMIT
+import doc_cli
 
 sys.dont_write_bytecode = True
 sys.stdout.reconfigure(encoding="utf-8")
@@ -32,7 +34,7 @@ def number(value):
     return n
 
 
-INTRO = """荣大智慧云 · rongda-cli 1.5.19
+INTRO = """荣大智慧云 · rongda-cli 1.5.21
 让 Agent 直接接入荣大智慧云，自动下载项目文档、为云端已有文件上传新版本。新版本替换当前版，保留历史记录。明确要求上传时自动检查，通过即提交，遇锁定或版本变化则停止。"""
 
 GUIDE = """登录后可以直接这样说：
@@ -92,7 +94,8 @@ def parser():
     for name in ("login","orgs","logout","switch_account","help","start"):
         cmds.add_parser(name)
     cmds.add_parser("manual", help="离线帮助，传 index 查看主题").add_argument("topic",nargs="?",default="index")
-    edit=cmds.add_parser("edit",help="云端原稿蓝锁编辑，详见 manual edit")
+    cmds.add_parser("status-many",help="同项目一次查询多份文件的版本和占用人").add_argument("addresses",nargs="+")
+    edit=cmds.add_parser("edit",help="云端原稿蓝锁编辑，详见 manual edit",description=workflow(cli=True))
     verbs=edit.add_subparsers(dest="verb",required=True)
     wait=verbs.add_parser("wait",help="排队等全部空闲；详见 manual queue")
     wait.add_argument("files",nargs="+")
@@ -114,12 +117,14 @@ def parser():
     begin.add_argument("files",nargs="+")
     commit=verbs.add_parser("commit",help="核对整个会话并回传修改")
     for command in (begin,commit):
-        command.add_argument("--brief",action="store_true",help="只精简成功回执，完整保留异常")
+        doc_cli.receipt_flags(command)
     commit.add_argument("session_id")
-    commit.add_argument("--remark",default="",help="统一说明，最多 50 字")
+    commit.add_argument("--remark",default="",help=f"统一说明建议 8～12 字，最多 {OPERATION_LOG_LIMIT} 字")
     commit.add_argument("--remarks",help="逐项说明 JSON 对象或 @文件，键为文件行 ID")
     verbs.add_parser("abort",help="保留本地稿并尝试释放本人本次蓝锁").add_argument("session_id")
-    verbs.add_parser("status",help="查看未完结会话或核实指定会话").add_argument("session_id",nargs="?",default="")
+    status_cmd=verbs.add_parser("status",help="按编号或原组地址找回编辑会话")
+    status_cmd.add_argument("session_id",nargs="?",default="")
+    status_cmd.add_argument("--addresses",nargs="+",help="同一会话全部原地址，与编号二选一")
     who=cmds.add_parser("whoami")
     who.add_argument("--migrate-from",choices=["cli","mcp"],help="仅当旧登录冲突且用户明确选定来源后使用")
     who.add_argument("--refresh",action="store_true",help="跳过项目缓存并列出全部项目")
@@ -161,7 +166,7 @@ def parser():
         if name=="prepare":
             t.add_argument("local_file")
             t.add_argument("--submit",action="store_true",help="检查通过即上传新版本")
-            t.add_argument("--remark",default="",help="操作日志正文，最多 50 字，不加工具前缀")
+            t.add_argument("--remark",default="",help=f"操作日志建议 8～12 字，最多 {OPERATION_LOG_LIMIT} 字，不加工具前缀")
     ls.add_argument("--page",type=number,default=0)
     ls.add_argument("--size",type=number,default=15)
     ls.add_argument("--brief", action="store_true",help="只看摘要，含本页锁定统计，配合 --include-counts 看全目录分类数")
@@ -169,13 +174,15 @@ def parser():
     choice.add_argument("request_id")
     choice.add_argument("decision",choices=["confirm","cancel"])
     choice.add_argument("reply")
-    import doc_cli
     doc_cli.register(cmds)
     return root
 
 
 def run(args):
     c=args.cmd
+    if c=="status-many":
+        import service
+        return service.file_status_batch(args.addresses)
     if c=="manual":
         import guide
         return dict(topic=args.topic,help=guide.page(args.topic))
@@ -194,7 +201,7 @@ def run(args):
         if args.verb=="begin":
             return edits.begin(args.files)
         if args.verb=="status":
-            return edits.status(args.session_id)
+            return edits.status(args.session_id,addresses=args.addresses)
         if args.verb=="abort":
             return edits.finish(args.session_id,abort=True)
         raw=args.remarks
@@ -273,7 +280,10 @@ def main():
                 data["online"]=documents.diagnose(*args.online)
         else:
             data=run(args)
-            if getattr(args,'brief',False) and args.cmd in ('edit','download-many','upload-many'):
+            brief=getattr(args,'brief',False)
+            if brief is None:
+                brief=len(data.get("items") or data.get("results") or [])>1
+            if brief and args.cmd in ('edit','download-many','upload-many'):
                 import outlines
                 data=outlines.receipt(data)
         print(json.dumps(data,ensure_ascii=False,separators=(",",":")))

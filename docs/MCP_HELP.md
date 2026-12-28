@@ -33,6 +33,8 @@ MCP 可直接用 rongda_help(topic="tool:wait_edit") 查任一工具在本机的
 | “全项目有多少份符合条件的材料” | search_documents 按文件名传 name，按正文传 content，只计数加 count_only=true。目录内按名称筛选才用 list_documents(keyword=...)。 |
 | “帮我查这一版里‘回款’怎么说” | 当前稿用 read_document(address=文件地址,keyword="回款")。旧稿用 read_version 加版本号。先给命中上下文和版本，找具体文件才跨目录搜索。 |
 | “把这三份都下到电脑上，接着核查” | 先查齐目标地址并去重，同一项目跨目录一次 download_selection(addresses=[…], background=false, brief=true)，不要逐份下载。整目录用 download_folder，同文件多版用 download_address(versions=[…])。 |
+| “查这三份谁在改、各是哪一版” | 同项目一次 file_status_batch(addresses=[…])。只查一份用 file_status。unknown 不能视作空闲。 |
+| “继续之前的联改” | 已知会话编号用 edit_status(session_id)，只有原组地址时用 edit_status(addresses=[…])，不要重新取稿。 |
 | “把这一反和二反按新表一起改了传回” | 同项目一次 begin_edit，全部 ready 后只改 local_path，关闭后一次 commit_edit。逐项核验。 |
 | “把我改好的两份发上去” | 直接用原地址与本地稿 prepare_upload_batch(submit=true)，不另拿蓝锁。只看预检时保留默认 false。 |
 | “等他改完告诉我” | wait_edit(mode="notify")，不占位。要本人接手选 reserve，要 Agent 预改并接手选 edit，先读 queue。 |
@@ -76,17 +78,19 @@ total 是本层筛选前总数，跨页筛选的 matched 是全部匹配数。in
 示例请求为“把采购说明中报告期改为 2026 年上半年，更新云端原件”。
 
 1. 沿用目录项返回的完整地址。同项目一次调用 begin_edit，参数示例为 {"files":["rongda://10/2/0/30/demo.docx?version=V2"]}。这是写操作，会申请单人本地编辑蓝锁并将最新稿下载到本机。无需另调状态、手动锁或下载工具。
+遇到 blocked 先看 summary 和 items。preflight=available 表示预检通过但整批未加锁。occupied 看 owner、cloud_state 和 occupied_since。用户明确要求等待才按 next_action 调 wait_edit。existing_session 表示本机找到并核实了原会话，核对是否同一任务再沿用，不另加锁。建议动作不代表授权。
+
 2. 仅当顶层 status 为 ready 才开始修改。保存 session_id，对照 items 中的 id、name、version 和 local_path。仅修改对应的 local_path，保持原格式、文件名和路径。工具不自动改写正文，也不会启动 Word。关闭编辑器，复核修改范围和文档可读性。
 3. 用户已经要求回传时，调用 commit_edit，例如 {"session_id":"<上一步原值>","remark":"更新采购说明报告期"}。无需追加确认。要求先看效果时先展示修改并告知仍有锁。用户明确放弃时调用 abort_edit，保留本地副本。不要对会话副本走普通上传。
 4. 逐项核对。verified 表示版本、存储编号和大小已回读核实，报告 new_version。unchanged 表示内容字节不变，已释放蓝锁且未新增版本。completed 可能同时包含这两类结果。其他状态查 recover。
 
-持锁期间逐份预传修改过的文件。临时断链后等待 1 秒、2 秒各重试一次，每次使用独立连接。全部预传完成才登记文件。核验基准版本、文件身份、可写性和本人本次锁后，解锁并立即提交新版。这两次请求之间仍有竞争窗口。不要同时在其他客户端编辑同一文件。同账号可沿用同一蓝锁，锁时间无法识别所有人工编辑。
+持锁期间逐份预传修改过的文件。临时断链按 1、2、4、8 秒附近的随机间隔换连接重试。首轮中断的文件延后，在其余文件完成首轮后补传一轮。每份每轮默认最多 5 次尝试（含首次），RONGDA_COS_ATTEMPTS_PER_PASS 可调为 1～20 次。全部预传完成才登记文件。核验基准版本、文件身份、可写性和本人本次锁后，解锁并立即提交新版。这两次请求之间仍有竞争窗口。不要同时在其他客户端编辑同一文件。同账号可沿用同一蓝锁，锁时间无法识别所有人工编辑。
 
-预传中断后先查 edit_status(session_id)。仅 stage=preupload_cos 且 safe_to_retry=true 时，可在原回传授权下用 commit_edit(session_id) 续传。沿用原副本和原日志，跳过已完成文件，中断的单份从头上传。不要循环调用。cloud_mutated=false 表示尚未登记文件、解锁或写入新版，COS 上可能已有临时对象。preuploaded / to_upload 统计已预传份数和需上传的修订稿总数。
+预传中断后先查 edit_status(session_id)。仅 stage=preupload_cos 且 safe_to_retry=true 时，可在原回传授权下用 commit_edit(session_id) 续传。沿用原副本和原日志，跳过已完成文件，中断的单份从头上传。仅在原指令仍有效、同一会话和相同文件内容时无需重复确认。requires_user_approval=false 不新增任何授权。不要循环调用。errors 和失败项里的 error_stage、error_type、error_detail 可定位授权、取路径、传输或校验异常。requires_manual_review=true 时交人工核实。cloud_mutated=false 表示尚未登记文件、解锁或写入新版，COS 上可能已有临时对象。preuploaded / to_upload 统计已预传份数和需上传的修订稿总数。
 
 ## batch · 一次处理多份稿件
 
-先分清交给你的是云上原件，还是用户已经改好的本地稿。联动改稿优先用以下路径，正常批次可用 brief=true。异常时完整保留问题项和核实路径。
+先分清交给你的是云上原件，还是用户已经改好的本地稿。联动改稿优先用以下路径，多份成功回执默认精简，传 brief=false 或 CLI --full 可查看完整字段。异常时完整保留问题项和核实路径。
 
 | 情境 | 调用顺序 | 交付前核对 |
 | --- | --- | --- |
@@ -110,7 +114,7 @@ total 是本层筛选前总数，跨页筛选的 matched 是全部匹配数。in
 
 整批预检通过才开始取锁，最多四份并行。某一项开始失败会尝试释放本批可确认归属的锁。先看整体状态，再逐项看异常。不要编辑只完成一部分的会话。
 
-保存完所有副本后调用一次 commit_edit。示例为 {"session_id":"<原值>","remarks":{"30":"补充供应商访谈结论","31":"更新采购金额汇总"}}。remarks 的键是返回的文件行 id 转成的字符串。未指定的项用 remark，默认“上传修订稿”。说明仅写实际改动，不加工具名，每项最多 50 字，不含表情等扩展字符。
+保存完所有副本后调用一次 commit_edit。示例为 {"session_id":"<原值>","remarks":{"30":"补充供应商访谈结论","31":"更新采购金额汇总"}}。remarks 的键是返回的文件行 id 转成的字符串。未指定的项用 remark，默认“上传修订稿”。说明仅写实际改动，不加工具名，每项建议 8～12 字，最多 14 字，不含表情等扩展字符。
 
 整批核对并完成预传后各文件独立提交。已提交的文件不会随其他项失败而回滚。若只想更新部分文件，应在开始前选好范围，或保留其他副本原样。提交后不要整批重放。回复示例为“已更新采购说明至 V3。采购表未修改，已释放编辑锁。”
 
@@ -141,7 +145,7 @@ CLI 等价命令：edit wait 地址1 地址2 --mode edit --timeout 10800 --hold-
 取锁或取消中（acquiring、cancelling）超过 120 秒无心跳时，用户要求放弃可调 cancel_edit_job 核对进程。进程在则等待，确认退出后转 attention，不自动解锁。拿到 session_id 先 edit_status，明确放弃才 abort_edit。只释放账号、版本和锁时间仍匹配的蓝锁。无法核实时请本人到桌面端确认。
 
 
-已有编号直接调用 edit_status(session_id)。编号遗失时调用 edit_status() 查本机当前账号未完结的会话，再传 session_id 核对云端。CLI 使用 edit status 或 edit status 会话编号。状态查询不解锁、不提交。MCP 和 CLI 在同一系统用户、同一登录下共用记录。不要把一次性上传预检编号当作编辑会话编号。
+已有编号直接调用 edit_status(session_id)。只记得原组完整地址时，直接传 edit_status(addresses=[…])。部分重合、多个候选或锁变化不能直接接管。CLI 可用 edit status --addresses 地址1 地址2。编号遗失时调用 edit_status() 查本机当前账号未完结的会话，再传 session_id 核对云端。CLI 使用 edit status 或 edit status 会话编号。状态查询不解锁、不提交。MCP 和 CLI 在同一系统用户、同一登录下共用记录。不要把一次性上传预检编号当作编辑会话编号。
 
 | 看到什么 | 应该怎么做 |
 | --- | --- |
@@ -162,7 +166,7 @@ CLI 等价命令：edit wait 地址1 地址2 --mode edit --timeout 10800 --hold-
 
 连续阅读沿用 read_id、相同目标、相同关键词及 next_offset。read_id 绑定本进程、账号、具体版本与查询。最多保留四个内存窗口，空闲五分钟后失效，续读仍重新核对权限和版本。窗口外或继续检索时会重新提取。过期时重新检查来源，版本已变就停下，不能将两版拼接。CLI 进程间无共享正文缓存，请保留原始带版本地址。
 
-仅问范围时可用 brief=true。摘要 first、last 是当前页的首尾，不能当成整份历史首尾。CLI 对应 versions --brief。按名称检索只取地址时传 include_path=false，省去路径查询。上传的操作日志仅写实际修改，最多 50 字，不含表情等扩展字符。
+仅问范围时可用 brief=true。摘要 first、last 是当前页的首尾，不能当成整份历史首尾。CLI 对应 versions --brief。按名称检索只取地址时传 include_path=false，省去路径查询。上传的操作日志仅写实际修改，建议 8～12 字，最多 14 字，不含表情等扩展字符。
 
 
 可将目录项的完整 address 原样传入单文件只读工具，无需拆 ID。保留 ?version=V… 和原有编码。多种定位信息同时提供时必须指向同一文件。
@@ -179,7 +183,7 @@ CLI 等价命令：edit wait 地址1 地址2 --mode edit --timeout 10800 --hold-
 ## tools · 按任务查找工具
 
 - 登录与导航：open_rongda_panel、login、whoami、logout、switch_account、list_all_projects、list_organizations、list_projects、list_documents、directory_tree、search_documents。
-- 读取及下载：file_status、list_papers、readonly_copy、download_file、document_properties、document_records、read_document、read_version、list_versions、download_address、download_version、download_folder、download_selection、download_jobs。
+- 读取及下载：file_status、file_status_batch、list_papers、readonly_copy、download_file、document_properties、document_records、read_document、read_version、list_versions、download_address、download_version、download_folder、download_selection、download_jobs。
 - 面板内部的 qr_session 负责二维码进度，rongda_card_state 只管内联卡片展开状态，rongda_download_progress 只读本机任务。均无需 Agent 主动调用。扫码登录请用 login。
 - 等候编辑：wait_edit、prepare_edit_draft、adjust_edit_job、list_edit_jobs、claim_edit_job、cancel_edit_job。先读 queue。
 - 云端编辑：begin_edit(files)、commit_edit(session_id, remark, remarks)、abort_edit(session_id)、edit_status(session_id)。参数详见 edit、batch、recover。

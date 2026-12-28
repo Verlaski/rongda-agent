@@ -314,8 +314,8 @@ def poll(db, job, owner, api, files):
         return True
     if result['status']=='blocked':
         # A peer may have won the race. Repeat reads only if no lock was requested.
-        if any('禁止上传' in i.get('message','') or 'VERSION_CONFLICT' in i.get('message','')
-               for i in result['items']):
+        causes={i.get('reason') for i in result['items'] if i.get('preflight')!='available'}
+        if result.get('locks_acquired')==0 and causes and causes <= {'FILE_OCCUPIED','VERSION_CONFLICT'}:
             if move(db,job,'acquiring','waiting',sid='',message='文件又被占用或版本更新，继续等待'):
                 return False
             move(db,job,'cancelling','cancelled')

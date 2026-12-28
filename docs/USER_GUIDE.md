@@ -1,4 +1,4 @@
-# 荣大智慧云操作指南 · v1.5.19
+# 荣大智慧云操作指南 · v1.5.21
 
 从你在荣大客户端里常做的事出发。左边找操作，中间看怎么对 Agent 说，右边供需要核对调用过程的人查阅。平时只说中文就可以。Agent 需要核实某个工具的实际参数，可用 rongda_help(topic="tool:wait_edit")，把 wait_edit 替换为表中的工具名。
 
@@ -108,10 +108,12 @@
 | 客户端操作或新增能力 | 你可以这样说 | MCP | CLI |
 | --- | --- | --- | --- |
 | 查锁 | 谁在编辑 | file_status | status 地址 |
+| 批量查状态 | 这几份稿件是什么版本、谁在改 | file_status_batch | status-many 地址1 地址2 |
 | 灰锁 | 手动锁上，或解除我的手动锁 | lock_file / unlock_file | lock 地址 / unlock 地址 |
 | 多文件灰锁 | 一起锁住这几份 | batch_file_lock | lock-many / unlock-many |
 | 蓝锁本地编辑 | 直接修改云端原件 | begin_edit | edit begin 地址1 地址2 |
 | 保存关闭后回传 | 把修订结果传回去 | commit_edit | edit commit 会话编号 |
+| 找回编辑副本 | 把刚才联改的原稿找回来，不重新下载 | edit_status(addresses) | edit status --addresses 地址1 地址2 |
 | 放弃、找回会话 | 这次先不传，保留草稿 | abort_edit / edit_status | edit abort 会话编号 / edit status |
 | 等空闲 | 等同事改完再拿这两份 | wait_edit | edit wait 地址1 地址2 --mode edit |
 | 边排队边预改 | 你先在副本改，别动原件 | prepare_edit_draft | edit draft 任务编号 |
@@ -124,7 +126,7 @@
 
 ### 上传、整理、回收站
 
-已有本地修订稿时，直接指明本地文件和云端原件。只想先看清单就说“仅预检”。明确要求上传时检查通过即提交。操作日志最多 50 字，不含表情等扩展字符，填写实际改动即可。
+已有本地修订稿时，直接指明本地文件和云端原件。只想先看清单就说“仅预检”。明确要求上传时检查通过即提交。操作日志建议 8～12 字，例如“统一研发转成本口径”，最多 14 字，不含表情等扩展字符，填写实际改动即可。
 
 | 客户端操作 | MCP 工具或操作名 | CLI |
 | --- | --- | --- |

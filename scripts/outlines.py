@@ -83,7 +83,8 @@ def receipt(data):
         if status == "completed" and any(r.get("cloud_state") != "未锁定" for r in rows):
             return data
         fields = ("local_path",) if status == "ready" else ("new_version", "crc64", "cloud_state")
-        result = keep(data, "view", "session_id", "status", "project", "logged_in", "draft_only")
+        result = keep(data, "view", "session_id", "status", "project", "logged_in", "draft_only",
+                      "next_action", "requires_user_approval","safe_to_retry","stage")
         result["items"] = [keep(r, "id", "name", "version", "status", *fields) for r in rows]
         return result
     if status == "verified" and len(rows) == data.get("verified_count") == data.get("total"):

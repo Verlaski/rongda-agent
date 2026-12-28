@@ -17,8 +17,8 @@ import outlines
 from platform_store import state_dir
 from ui_protocol import Surface
 
-URI = "ui://rongda/documents-v23.html"
-PANE_URI = "ui://rongda/panel-v21.html"
+URI = "ui://rongda/documents-v24.html"
+PANE_URI = "ui://rongda/panel-v22.html"
 MIME = "text/html;profile=mcp-app"
 OPEN_PANEL = "open_rongda_panel"
 

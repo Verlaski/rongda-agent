@@ -36,6 +36,15 @@ header{flex-wrap:wrap;gap:6px}#exit{color:#a43e33}#exit:hover{background:#fff2ee
  .historyRow .versionTime{white-space:normal}
 }
 .editItem{overflow-wrap:anywhere;border-bottom:1px solid #e6ebf3;padding:10px 0}.editItem small{color:#546785}
+.fileCheck{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:4px 10px;padding:11px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+.fileCheck small{grid-column:1/-1;color:var(--muted)}
+.fileCheck strong{font-size:13px;font-weight:600}
+.fileCheck span{border-radius:6px;font-size:12px;padding:3px 7px;color:#83500a;background:#fff1d9}
+.fileCheck.available span{color:#076348;background:#dff6ec}
+.fileCheck.unknown span{color:#655c80;background:#efedf5}
+:root[data-theme=dark] .fileCheck span{color:#ffcc8b;background:#4c3724}
+:root[data-theme=dark] .fileCheck.available span{color:#88e6c3;background:#123f35}
+:root[data-theme=dark] .fileCheck.unknown span{color:#c6cfe4;background:#363d50}
 .queueGrid{background:#f4f8ff;border-radius:10px;display:grid;grid-template-columns:76px minmax(0,1fr);padding:14px;gap:9px;overflow-wrap:anywhere}.queueGrid small{color:#48638c}
 body.live main{margin:12px auto}
 :is(body.live,body.aux) #detail{scroll-margin-block:8px}
@@ -792,6 +801,21 @@ function render(d){
  clearTimeout(queueTimer);queueEpoch++
  current=d;qrRev++;box.replaceChildren();foot.replaceChildren();alertBox.textContent='';logged(d.logged_in,d.user)
  if(d.view==='downloads')return showDownloads(d)
+ if(d.view==='status_batch'){
+  const s=d.summary
+  box.append(el('h2','文件状态 · '+s.total+' 份'),el('div',lockSummary(s),'hint'))
+  const list=el('div',null,'scroll')
+  for(const x of d.items){
+   const item=el('section',null,'fileCheck '+x.status)
+   const details=[x.version,x.version_changed&&'与原地址版本不同',x.userName,x.lockTime,x.message]
+   item.append(el('strong',x.name),el('span',x.state),el('small',details.filter(Boolean).join(' · ')))
+   item.title=x.address
+   list.append(item)
+  }
+  box.append(list)
+  foot.append('仅查询，未加锁。'+(s.duplicates?'已合并 '+s.duplicates+' 项重复地址。':''))
+  return
+ }
  if(d.view==='browser'){
   box.append(el('p',d.message))
   return
@@ -812,24 +836,41 @@ function render(d){
  if(d.view==='edit'){
   const states={handed_off:'已交给桌面端 · 请本人接手',staging:'预传结果待核实',conflict:'版本或锁已变化 · 保留本地稿',ready:'已锁定 · 请编辑本地副本',completed:'编辑已完成',attention:'请逐项核对',blocked:'编辑已停止',aborted:'已放弃编辑',verified:'新版已核验',unchanged:'未修改 · 已解锁',not_started:'未开始',staged:'已预传 · 未提交',locked:'已加锁',unverified:'结果待核实',inspected:'会话状态'}
   Object.assign(states,{cos_ready:'已预传 · 待登记',preupload_failed:'预传中断',preupload_blocked:'预传已停止',registering:'文件登记结果待核实',releasing:'解锁结果待核实',submitting:'提交结果待核实'})
+  states.existing_session='已找到原编辑会话'
+  if(d.status==='blocked'&&d.locks_acquired===0)states.blocked=d.reason==='FILE_OCCUPIED'?'文件被占用，整批未取稿':'请核对取稿条件'
   box.append(el('small',d.project+' · '+d.items.length+' 份文档','hint'),el('h2',states[d.status]||d.status))
+  if(d.summary&&d.locks_acquired===0)box.append(el('div',lockSummary(d.summary)+' · 本次未加锁','hint'))
+  if(d.status==='existing_session')box.append(el('div','已核实原锁和版本，未重新取稿。请核对原任务再沿用副本。','hint'))
   if(d.stage==='preupload_cos'){
    box.append(el('div','已预传 '+d.preuploaded+' / '+d.to_upload+' 份修订稿，尚未登记新版。'+
-    (d.safe_to_retry?'可用原会话续传剩余文件，请保留原稿和编辑锁。':'请先核对本地稿、版本和锁，暂勿重传。'),'hint'))
+    (d.safe_to_retry?'网络恢复后可按原授权续传剩余文件，请保留原稿和编辑锁。':'请先核对本地稿、版本和锁，暂勿重传。'),'hint'))
   }else if(d.stage==='register'||d.stage==='publish'){
    box.append(el('div','已进入'+(d.stage==='register'?'文件登记':'解锁提交')+'阶段，请逐项核对，勿重复提交。','hint'))
   }
   const list=el('div',null,'scroll')
   for(const x of d.items){
+   if(x.preflight){
+    const item=el('section',null,'fileCheck '+x.preflight)
+    item.append(el('strong',x.name),el('span',x.preflight==='available'?'预检通过':x.preflight==='occupied'?x.cloud_state:'待核对'))
+    item.append(el('small',[x.version,x.preflight==='occupied'?(x.owner||'未返回占用人'):x.preflight==='unknown'&&x.message,
+      x.occupied_since].filter(Boolean).join(' · ')))
+    list.append(item)
+    continue
+   }
    const item=el('section',null,'review editItem')
-   const label=x.status==='ready'&&d.status!=='ready'?'待处理':states[x.status]||x.status
+   const label=x.status==='ready'&&d.status!=='ready'?(d.status==='existing_session'?'原会话副本':'待处理'):states[x.status]||x.status
    item.append(el('b',x.name),el('div',[x.version,x.new_version&&'→ '+x.new_version,label,x.cloud_state].filter(Boolean).join('  '),'hint'))
-   if(x.message)item.append(el('div',x.message,'lock'))
+   if(x.message)item.append(el('div',x.message,x.preflight==='available'?'hint':'lock'))
+   if(x.error_type&&x.cos_attempts)item.append(el('small','累计预传 '+x.cos_attempts+' 次'+(x.part_number?' · 第 '+x.part_number+' 片':'')))
    if(x.remark&&x.status==='verified')item.append(el('div',x.remark))
    if(x.local_path&&x.status!=='verified'&&x.status!=='unchanged')item.append(el('small',x.local_path))
    list.append(item)
   }
   box.append(list)
+  if(d.status==='blocked'&&d.locks_acquired===0){
+   foot.append(d.next_action==='wait_edit'?'本次未发起排队。需要等待时请告诉助手。':'未重新取稿，请先核对原文件或会话。')
+   return
+  }
   foot.append(d.draft_only?'只改不传，完成后放弃编辑释放锁，保留本地稿。':d.status==='handed_off'?'请在荣大客户端本地编辑，关闭后核实已解锁。':d.status==='ready'?'保存并关闭后可提交，放弃编辑会保留本地稿。':'本地副本保留在本机。')
   return
  }
@@ -901,8 +942,8 @@ function render(d){
   return
  }
  if(d.view==='proposal'&&d.status==='blocked'){
-  box.append(el('h2','上传已阻止'),el('p',d.target.docName),el('p',d.message),
-   el('p',[d.expected_version,'→',d.current_version,d.state?.state,d.state?.userName].filter(Boolean).join(' ')))
+  box.append(el('h2','上传已阻止'),el('p',d.target?.docName||d.session_id||''),el('p',d.message),
+   el('p',[d.expected_version,d.current_version&&'→',d.current_version,d.state?.state,d.state?.userName].filter(Boolean).join(' ')))
   return
  }
  if(d.view==='proposal'){
@@ -1009,9 +1050,15 @@ function summarize(d){
    folder_download:'文件夹下载','download-set':'版本下载',orgs:'组织',projects:'项目',login:'扫码登录',outline:'摘要'}
  if(d.view==='account')return !d.logged_in?'未登录':d.total+' 个组织'+(d.project_total==null?'':' · '+d.project_total+' 个项目')
  const part=d.view==='files'?place:file||place
+ if(d.view==='status_batch')return '文件状态 · '+d.summary.total+' 份 · '+lockSummary(d.summary)
+ if(d.view==='edit'&&d.summary)return [place,'未取稿',lockSummary(d.summary)].filter(Boolean).join(' · ')
+ if(d.status==='existing_session')return '原编辑会话 · '+d.items.length+' 份 · 未重复取稿'
  const action=status[d.status]||d.state?.state
  const count=d.total??d.items?.length
  return [part,(!part||d.view!=='files')&&label[d.view],action||((count!=null)?count+' 项':'')].filter(Boolean).join(' · ')||'项目文档'
+}
+function lockSummary(s){
+ return [s.available+' 空闲',s.occupied+' 占用',s.unknown&&s.unknown+' 待核对'].filter(Boolean).join(' · ')
 }
 function resize(force=false){
  if(!embed||sidebar||(!current&&!digest.textContent))return

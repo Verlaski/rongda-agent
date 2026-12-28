@@ -5,6 +5,7 @@ import tempfile
 from concurrent.futures import Future
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from pathlib import Path
 from threading import Lock
 
 from doc_contract import scope_matches
@@ -127,6 +128,21 @@ def snapshot(path, approved_digest, expected_size=None):
 _hooks = None
 
 
+def standalone_draft(path):
+    """Ordinary uploads must never consume the originals managed by edit sessions."""
+    import platform_store as store
+    from rdapi import UploadBlocked
+
+    root = (store.state_dir() / "edits").resolve()
+    source = Path(path).resolve()
+    if source.is_relative_to(root) or (source.is_dir() and root.exists() and root.is_relative_to(source)):
+        relative = source.relative_to(root).parts if source.is_relative_to(root) else ()
+        sid = relative[0] if relative and relative[0].startswith("edit_") else ""
+        raise UploadBlocked("EDIT_SESSION_COPY",
+                            "编辑会话目录不能通过普通上传提交。先查 edit_status，核实原会话和回传授权后用 commit_edit。",
+                            session_id=sid,next_action="edit_status",requires_user_approval=False)
+
+
 def register_origin_hooks(hooks):
     """Pass a ws_origin-compatible module at startup, or None for standalone use."""
     global _hooks
@@ -134,6 +150,7 @@ def register_origin_hooks(hooks):
 
 
 def guard_new_upload(api, parent, path):
+    standalone_draft(path)
     # First uploads have no cloud document or base version to pass to guard_upload.
     guard = getattr(_hooks, "guard_new_upload", None)
     if guard is not None:
