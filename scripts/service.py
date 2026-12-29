@@ -81,7 +81,7 @@ def _directory_slice(api, epoch, parent, page, size, keyword, folders_only, pref
 
 def list_documents(
     org_id, project_id, parent_id=0, page=0, page_size=15, keyword="", detailed=False, *,
-    folders_only=False, prefix="", include_counts=False, panel=panel
+    folders_only=False, prefix="", include_counts=False, panel=panel, compact_addresses=False
 ):
     """普通查询先分页再筛关键词。启用文件夹、前缀或统计选项时先筛整个当前目录再分页。"""
     check(page >= 0 and 1 <= page_size <= 300, "分页参数错误")
@@ -103,7 +103,7 @@ def list_documents(
             )
             if r["docType"] == 0:
                 row.update(st[r["id"]] if detailed else pick(st[r["id"]], "state"))
-                row["address"] = address(a, r, compact=not detailed)
+                row["address"] = address(a, r, compact=compact_addresses or not detailed)
             data.append(row)
         ctx = (
             context(a, parent_id)
@@ -397,10 +397,10 @@ def _read(target, wanted, offset, limit, read_id, keyword, *, cli=False):
         return result
 
 
-def read_document(org_id=None, project_id=None, parent_id=None, file_id=None, offset=0, limit=8000, read_id="", keyword="", *, address=None):
-    """读取当前版。续读携带 read_id 和 next_offset，版本变化时停止。"""
+def read_document(org_id=None, project_id=None, parent_id=None, file_id=None, offset=0, limit=8000, read_id="", keyword="", *, address=None, version=None):
+    """显式版本号读取历史，省略时严格核对当前版。续读沿用原版本和 read_id。"""
     target = locator.file_target(org_id, project_id, parent_id, file_id, address)
-    return _read(target, "", offset, limit, read_id, keyword)
+    return _read(target, "" if version is None else _version_name(version), offset, limit, read_id, keyword)
 
 
 def read_version(file_address, version, offset=0, limit=8000, read_id="", keyword=""):

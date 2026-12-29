@@ -17,8 +17,8 @@ import outlines
 from platform_store import state_dir
 from ui_protocol import Surface
 
-URI = "ui://rongda/documents-v27.html"
-PANE_URI = "ui://rongda/panel-v25.html"
+URI = "ui://rongda/documents-v28.html"
+PANE_URI = "ui://rongda/panel-v26.html"
 MIME = "text/html;profile=mcp-app"
 OPEN_PANEL = "open_rongda_panel"
 
@@ -74,6 +74,11 @@ def rongda_card_state(
     return {"expanded": expanded}
 
 
+def model_visible(tool):
+    """App callbacks stay callable without appearing in model instructions."""
+    return (tool.meta or {}).get("ui", {}).get("visibility") != ["app"]
+
+
 def present(result, brief, project=outlines.summarize):
     """The model receives the brief result. Native cards retain the original data."""
     if not brief:
@@ -98,18 +103,20 @@ def view_data(result):
 
 
 class RongdaServer(FastMCP):
-    def __init__(self, *args, adapters=(), argument_hints=None, strict_arguments=(), **kwargs):
+    def __init__(self, *args, adapters=(), argument_hints=None, strict_arguments=(), app_aliases=(), **kwargs):
         super().__init__(*args, **kwargs)
         self.adapters = tuple(adapters)
         self.argument_hints = argument_hints or {}
         self.strict_arguments = frozenset(strict_arguments)
+        self.app_aliases = frozenset(app_aliases)
 
     async def call_tool(self, name, arguments):
         # FastMCP otherwise discards unknown arguments, potentially broadening a query.
         if name in self.strict_arguments:
             allowed=self._tool_manager.get_tool(name).parameters["properties"]
             if set(arguments or {})-allowed.keys():
-                raise ToolError("存在未识别参数，未执行。请核对工具签名，部分处理请使用 file_ids。")
+                hint = "部分处理请使用 file_ids。" if name in {"commit_edit", "abort_edit"} else ""
+                raise ToolError("存在未识别参数，未执行。请核对工具签名。" + hint)
         for field, hint in self.argument_hints.get(name, {}).items():
             if field in (arguments or {}):
                 raise ToolError(hint)
@@ -159,9 +166,13 @@ class RongdaServer(FastMCP):
     async def list_tools(self):
         tools = await super().list_tools()
         if not self.surface().native:
-            tools = [t for t in tools if t.name not in {"rongda_card_state", "rongda_download_progress"}]
+            tools = [t for t in tools if t.name not in self.app_aliases and model_visible(t)]
         sidebar = self._sidebar(self.extensions())
         for tool in tools:
+            # Older card callbacks remain callable without advertising a second model route.
+            if tool.name in self.app_aliases:
+                meta = tool.meta or {}
+                tool.meta = {**meta, "ui": {**meta.get("ui", {}), "visibility": ["app"]}}
             if sidebar and tool.name == OPEN_PANEL:
                 tool.meta = {**card_meta(PANE_URI), **sidebar.entrypoint()}
             # Compact the wire schema, leaving FastMCP's validation models untouched.

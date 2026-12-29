@@ -1,12 +1,12 @@
 """Project-document reads shared by the MCP and both standalone packages."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
 import auth
-from control import address
+from control import address, live, states
 from locator import batch_targets, file_target, matches_target
 from rdapi import API, check, pick, rows, version
 
@@ -15,8 +15,8 @@ SEARCH = BASE + "v345/queryFileByCondition"
 from doc_contract import TYPES, scope_matches
 
 EMPTY = " 返回 -504 查询结果为空"
-SEARCH_HINT = ("文件名用 name，正文用 content，也可用 kind、editor、since、until。"
-               "search_documents 不支持 keyword，目录内筛选用 list_documents(keyword=...)。")
+SEARCH_HINT = "文件名用 name，正文用 content，兼容 keyword 文件名别名。也可按类型、时间、修改人或本地编辑锁检索。"
+BEIJING = timezone(timedelta(hours=8))
 
 
 @contextmanager
@@ -113,7 +113,7 @@ def _prefetch_paths(api, selected, cache):
     # breadcrumb still checks each chain for cycles before returning it.
 
 
-def item(api, r, cache, *, include_path=True):
+def item(api, r, cache, *, include_path=True, compact=False):
     check(str(r["projectId"]) == api.h["projectId"], "搜索结果项目不一致")
     info = pick(
         r,
@@ -135,8 +135,110 @@ def item(api, r, cache, *, include_path=True):
     if include_path:
         info["path"] = "/".join(breadcrumb(api, int(r["parentId"]), cache) + [r["docName"]])
     if r["docType"] == 0:
-        info.update(version=version(r), address=address(api, r))
+        info.update(version=version(r), address=address(api, r, compact=compact))
     return info
+
+
+def _millis(value):
+    stamp = datetime.strptime(value, "%Y-%m-%d %H:%M:%S").replace(tzinfo=BEIJING)
+    return int(stamp.timestamp() * 1000)
+
+
+def _candidate_pages(api, data):
+    """Each interval must reconcile against the server total, including folders."""
+    verify(api)
+    def fetch(number):
+        verify(api)
+        rows, total = listing(api, SEARCH, data, pageNo=number, pageSize=300)
+        check(total is not None and total >= 0, "搜索缺少有效总数")
+        check(all(str(r.get("projectId")) == api.h["projectId"] and scope_matches(r, api.h["orgId"])
+                  for r in rows), "搜索结果项目不一致")
+        return rows, total
+
+    first, total = fetch(0)
+    if total > 9900:
+        # Empirical deep-offset window. Split at whole seconds, never drop the tail.
+        left, right = data.get("beginTime"), data.get("endTime")
+        check(left is not None and right is not None and right-left > 1000,
+              "候选超出深分页窗口，请缩小目录范围，未生成全量统计")
+        mid = ((left + right) // 2000) * 1000
+        amount = yield from _candidate_pages(api, dict(data, endTime=mid))
+        amount += yield from _candidate_pages(api, dict(data, beginTime=mid))
+        check(amount == total, "分段范围的结果总数发生变化，请刷新")
+        return total
+    offset = 0
+    batch = first
+    while True:
+        check(len(batch) == min(300, total - offset), "检索分页未完整返回，请刷新")
+        if batch:
+            yield batch
+        offset += len(batch)
+        if offset == total:
+            return total
+        batch, expected = fetch(offset // 300)
+        check(expected == total, "检索范围在分页期间发生变化，请刷新")
+
+
+def _activity(api, data, local_edit, after, editor, page, size, count_only):
+    seen, candidates, locks = set(), [], {}
+    issues = Counter()
+    for batch in _candidate_pages(api, data):
+        ready = []
+        for r in batch:
+            fid = r["id"]
+            check(fid not in seen, "跨页出现重复文件，请刷新")
+            seen.add(fid)
+            if r.get("docType") != 0:
+                continue
+            if after is not None:
+                try:
+                    updated = _millis(r.get("updateTime"))
+                except (ValueError, TypeError):
+                    issues["time"] += 1
+                    continue
+                if not after < updated < data["endTime"]:
+                    continue
+            if editor:
+                user = r.get("updateUserName") or (r.get("createUserName") if r.get("createBy") == r.get("updateBy") else "")
+                if not user and not editor.isdecimal():
+                    issues["editor"] += 1
+                if editor.casefold() not in (user or "").casefold() and editor != str(r.get("updateBy")):
+                    continue
+            ready.append(r)
+        if not local_edit:
+            candidates.extend(ready)
+            continue
+        if not ready:
+            continue
+        verify(api)
+        flags = states(api, [r["id"] for r in ready])
+        for r in ready:
+            flag = flags.get(r["id"], {})
+            kind = flag.get("lockType")
+            if flag.get("lockState") is True and type(kind) is int and kind in (0,1,2,3):
+                if kind == 0:
+                    locks[r["id"]] = flag
+                    candidates.append(r)
+            elif flag.get("state") != "未锁定":
+                issues["lock"] += 1
+    if after is not None:
+        candidates.sort(key=lambda r: (r["updateTime"], int(r["id"])), reverse=True)
+    selected = [] if count_only else candidates[page*size:(page+1)*size]
+    details = {}
+    if local_edit:
+        for r in selected:
+            verify(api)
+            fid = r["id"]
+            try:
+                source = r if r.get("docId") else node(api, fid, False)
+                resolved = live(api, source, locks[fid])
+                check(resolved.get("userName") and resolved.get("lockTime"), "锁详情不完整")
+                details[fid] = pick(resolved, "state", "lockType", "userName", "lockTime")
+            except (ValueError, OSError, RuntimeError, KeyError):
+                issues["detail"] += 1
+                details[fid] = {"state": "锁详情待核实"}
+    verify(api)
+    return selected, len(candidates), details, dict(issues)
 
 
 def search(
@@ -153,12 +255,13 @@ def search(
     size=30,
     count_only=False,
     include_path=True,
+    *, local_edit=False, modified_after="", api=None, compact=False,
 ):
     """Run server search without creating a mirror. Filter editor across all pages."""
     check(0 < size <= 100 and page >= 0 and folder >= 0, "分页或目录参数错误")
     check(kind in ("", *TYPES), "不支持的文件类型")
     check(
-        any([name.strip(), content.strip(), kind, since, until, editor.strip()]),
+        any([name.strip(), content.strip(), kind, since, until, editor.strip(), local_edit, modified_after]),
         "至少指定一个检索条件。" + SEARCH_HINT,
     )
     data = dict(
@@ -170,6 +273,12 @@ def search(
         docContent=content,
         suffixList=TYPES.get(kind, []),
     )
+    if local_edit:
+        data.update(fileStatus=[21], dirStatus=[])
+    check(not (modified_after and since), "modified_after 和 since 二选一")
+    after = _millis(modified_after) if modified_after else None
+    if after is not None:
+        since = modified_after.split(" ")[0]
     if since or until:
         since = since or "1970-01-01"
         until = until or datetime.now(timezone(timedelta(hours=8))).date().isoformat()
@@ -182,9 +291,12 @@ def search(
                 (stamp + timedelta(days=int(field == "endTime"))).timestamp() * 1000
             )
             data["timeQueryType"] = 7
+    if after is not None:
+        data["beginTime"] = after
     if since and until:
         check(data["beginTime"] < data["endTime"], "起止日期错误")
-    with project(org, pid) as api:
+    with (project(org, pid) if api is None else nullcontext(api)) as api:
+        check(identity(api) == dict(org_id=org, project_id=pid), "搜索范围不一致")
         cache = {}
         if folder:
             cache[folder] = node(api, folder, True)
@@ -194,7 +306,14 @@ def search(
         if count_only and not editor:
             current, limit = 0, 1
         matched = unknown = 0
-        while True:
+        activity = local_edit or after is not None
+        details, extra = {}, {}
+        if activity:
+            selected, matched, details, issues = _activity(api, data, local_edit, after, editor, page, size, count_only)
+            unknown = issues.get("editor", 0)
+            extra = dict(local_edit=local_edit, modified_after=modified_after, incomplete=bool(issues),
+                         unresolved=issues, checked_at=datetime.now(BEIJING).isoformat(timespec="seconds"))
+        while not activity:
             verify(api)
             batch, total = listing(api, SEARCH, data, pageNo=current, pageSize=limit)
             check(total is not None, "原生搜索缺少总数，无法确认结果")
@@ -228,7 +347,8 @@ def search(
         if include_path and not count_only and selected:
             _prefetch_paths(api, selected, cache)
         results = [] if count_only else [
-            item(api, r, cache, include_path=include_path) for r in selected
+            {**item(api, r, cache, include_path=include_path, compact=compact), **details.get(r["id"], {})}
+            for r in selected
         ]
         names = Counter(r["docName"].casefold() for r in results)
         for r in results:
@@ -237,6 +357,7 @@ def search(
         return dict(
             **identity(api),
             scope_folder=folder,
+            **extra,
             engine="荣大原生检索",
             total=matched,
             unresolved_editors=unknown,

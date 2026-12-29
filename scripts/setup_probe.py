@@ -10,8 +10,9 @@ import threading
 MIME = "text/html;profile=mcp-app"
 AUX = "com.google.antigravity/ui"
 PANEL = "open_rongda_panel"
-REQUIRED = {"rongda_help", "whoami", "list_documents", "list_versions", "read_document",
-            "file_status_batch", "download_selection", "prepare_upload_batch", "begin_edit", "commit_edit", "abort_edit"}
+REQUIRED = {"rongda_help", "whoami", "list_all_projects", "list_documents", "search_documents",
+            "list_versions", "read_document", "file_status", "download_selection", "prepare_upload_batch",
+            "begin_edit", "commit_edit", "abort_edit"}
 CLI_MODULES = {"httpx", "qrcode", "PIL", "docx", "openpyxl", "pypdf", "qcloud_cos", "crcmod",
                "win32cred", "win32crypt", "win32com", "win32event", "keyring"}
 
@@ -78,7 +79,10 @@ def _handshake(proc, report, antigravity):
     tools = {tool["name"]: tool for tool in listing}
     report["tools"] = len(tools)
     _check(len(tools) == len(listing), "MCP 工具列表有重名。")
-    missing = REQUIRED - tools.keys()
+    model = {k: v for k, v in tools.items() if
+             v.get("_meta", {}).get("ui", {}).get("visibility") != ["app"]}
+    report["model_tools"] = len(model)
+    missing = REQUIRED - model.keys()
     _check(not missing, "缺少荣大工具：" + "、".join(sorted(missing)))
     props = tools["list_documents"]["inputSchema"]["properties"]
     report["directory_filters"] = {"folders_only", "prefix", "include_counts"} <= props.keys()

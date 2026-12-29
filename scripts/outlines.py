@@ -3,7 +3,32 @@
 from collections import Counter
 
 
+def map_results(result, project):
+    return {**result, "groups": [
+        {**group, "result": project(group["result"])} if "result" in group else group
+        for group in result["groups"]
+    ]}
+
+
+def search_rows(result):
+    """Card keeps full paths. Preserve identities, actionable addresses and ambiguous names."""
+    if result["view"] == "query_groups":
+        return map_results(result, search_rows)
+    rows = []
+    for item in result["items"]:
+        row = dict(item)
+        row.pop("docSize", None)
+        if row.get("updateUserName"):
+            row.pop("updateBy", None)
+        if not row.get("same_name_on_page"):
+            row.pop("path", None)
+        rows.append(row)
+    return {**result, "items": rows}
+
+
 def summarize(result):
+    if result["view"] == "query_groups":
+        return map_results(result, summarize)
     rows = result["items"]
     out = {
         k: result[k]

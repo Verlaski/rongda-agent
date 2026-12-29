@@ -245,6 +245,8 @@ body.aux main{margin:0;height:100%;display:flex;flex-direction:column;border:0;b
  .dlList .row{grid-template-columns:minmax(0,1fr) 37px 54px}
  .dlList .row .dlIndex{display:none}
 }
+.queryTabs{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 12px}
+.queryTabs button{max-width:100%;white-space:normal;overflow-wrap:anywhere}
 </style>
 <main><header><svg viewBox="0 0 32 32" fill="none"><rect width="32" height="32" rx="9" fill="#175ed4"/><path d="M8 21h15a4 4 0 000-8 7.1 7.1 0 00-13.8 1A3.6 3.6 0 008 21Z" stroke="white" stroke-width="2"/><path d="m13 17 3-3 3 3m-3-2v9" stroke="white" stroke-width="2"/></svg><b>荣大智慧云</b><span class="pill">生产环境</span><span class="sp"></span><button id="auth" title="查看账号和组织">连接中</button><button id="sign">扫码登录</button><button id="exit" hidden>退出登录</button><span id="digest"></span><button type="button" id="fold" hidden aria-controls="content foot" aria-expanded="true">收起</button></header><div id="progress"></div><div id="alert" role="status"></div><div id="content"><p>正在加载项目文档…</p></div><footer id="foot">荣大智慧云 · 项目文档</footer></main>
 <script>
@@ -807,7 +809,23 @@ function showDownloads(initial){
  schedule()
 }
 
+function queryGroups(d,index=0){
+ const group=d.groups[index]
+ render(group.result||{view:'query_error',logged_in:d.logged_in,message:group.error})
+ const nav=el('div',null,'queryTabs')
+ nav.setAttribute('aria-label','切换查询结果')
+ d.groups.forEach((g,i)=>{
+  const result=g.result
+  const count=result?.matched??result?.total
+  const note=g.error?'查询失败':result?.incomplete?'待核实':count==null?'':String(count)
+  const b=btn(g.label+(note?' · '+note:''),()=>queryGroups(d,i),i===index?'primary':'')
+  b.setAttribute('aria-pressed',String(i===index))
+  nav.append(b)
+ })
+ box.prepend(nav)
+}
 function render(d){
+ if(d.view==='query_groups')return queryGroups(d)
  if(downloadCard){
   if(d.view==='downloads'&&downloadCard.id===d.job_id)return
   downloadCard.close();downloadCard=null
@@ -821,6 +839,10 @@ function render(d){
  if(live)window.scrollTo(0,0)
  clearTimeout(queueTimer);queueEpoch++
  current=d;qrRev++;box.replaceChildren();foot.replaceChildren();alertBox.textContent='';logged(d.logged_in,d.user)
+ if(d.view==='query_error'){
+  box.append(el('h2','该组查询未完成'),el('p',d.message,'hint'))
+  return
+ }
  if(d.view==='downloads')return showDownloads(d)
  if(d.view==='status_batch'){
   const s=d.summary
@@ -1001,7 +1023,13 @@ function render(d){
  b.append(el('b',x.orgName||x.name),spacer(),el('small','#'+x.id));grid.append(b)}
  box.append(grid);foot.append(d.items.length+' 项');return}
  if(d.view==='search'||d.view==='tree'){
-  box.append(el('h2',(d.view==='tree'?'目录树':'项目搜索')+' · '+d.total+' 项'))
+  const heading=d.view==='tree'?'目录树':d.local_edit?'本地编辑锁':d.modified_after?'最近修改':'项目搜索'
+  box.append(el('h2',heading+' · '+d.total+' 项'))
+  if(d.modified_after)box.append(el('small','修改时间晚于 '+d.modified_after+'（北京时间）'))
+  if(d.incomplete){
+   const labels={time:'修改时间',editor:'修改人',lock:'锁状态',detail:'锁详情'}
+   box.append(el('div','待核实 · '+Object.entries(d.unresolved).map(([k,v])=>(labels[k]||k)+' '+v+' 项').join('，'),'hint'))
+  }
   const list=el('div',null,'scroll')
   for(const row of d.items){
    const wrap=el('div',null,'line')
@@ -1010,6 +1038,8 @@ function render(d){
    jump.style.paddingLeft=(8+((row.level||1)-1)*14)+'px'
    jump.style.textAlign='left';jump.style.overflowWrap='anywhere'
    wrap.append(jump,spacer())
+   if(d.local_edit)wrap.append(el('small',[row.state,row.userName,row.lockTime].filter(Boolean).join(' · ')))
+   if(d.modified_after)wrap.append(el('small',['修改',row.updateTime,row.updateUserName].filter(Boolean).join(' · ')))
    if(row.address){
     const copyLink=btn('复制地址',()=>copy(row.address,copyLink))
     wrap.append(el('small',row.version),copyLink,btn('下载',()=>go('download_address',{file_address:row.address})))
@@ -1169,6 +1199,7 @@ function summarize(d){
  if(d.view==='account')return !d.logged_in?'未登录':d.total+' 个组织'+(d.project_total==null?'':' · '+d.project_total+' 个项目')
  const part=d.view==='files'?place:file||place
  if(d.view==='status_batch')return '文件状态 · '+d.summary.total+' 份 · '+lockSummary(d.summary)
+ if(d.view==='query_groups')return '分组查询 · '+d.groups.length+' 组'+(d.status==='complete'?'':' · 待核实')
  if(d.view==='queue'&&d.grouped)return '排队编辑 · '+queueSummary(d)
  if(d.view==='edit'&&d.queue&&d.status==='blocked')return '排队编辑 · '+queueSummary(d.queue)
  if(d.view==='edit'&&(d.skipped||d.sessions||d.queue)&&['ready','existing_session'].includes(d.status))return editSummary(d)
