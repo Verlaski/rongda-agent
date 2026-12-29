@@ -69,7 +69,9 @@ def receipt(data):
         return {k: row[k] for k in keys if k in row}
 
     rows = data.get("results") or data.get("items")
-    if not rows or data.get("next_page") or data.get("failures") or data.get("warning"):
+    if (not rows or data.get("next_page") or data.get("failures") or data.get("warning")
+            or any(data.get(key) for key in ("skipped","sessions","queue","queue_error","errors",
+                                              "selected_file_ids","previously_finished"))):
         return data
     if any(
         r.get("message") or r.get("origin_warning") or r.get("error") or r.get("warning") for r in rows
@@ -98,7 +100,7 @@ def receipt(data):
     if status == "complete" and data.get("counts") == {"complete": len(rows)}:
         if any(r.get("state") != "complete" for r in rows):
             return data
-        result = keep(data, "status", "job_id", "counts", "directory")
+        result = keep(data, "status", "job_id", "counts", "directory", "duplicates")
         try:
             result["items"] = [
                 dict(

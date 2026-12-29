@@ -47,6 +47,7 @@ def download_view(task):
         job_id=task["job_id"],
         status=task["status"],
         counts=counts,
+        duplicates=task.get("duplicates",0),
         total=sum(counts.values()),
         completed=counts.get("complete", 0),
         failed=counts.get("failed", 0),

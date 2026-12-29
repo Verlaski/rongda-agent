@@ -35,7 +35,7 @@ MCP 可直接用 rongda_help(topic="tool:wait_edit") 查任一工具在本机的
 | “把这三份都下到电脑上，接着核查” | 先查齐目标地址并去重，同一项目跨目录一次 download_selection(addresses=[…], background=false, brief=true)，不要逐份下载。整目录用 download_folder，同文件多版用 download_address(versions=[…])。 |
 | “查这三份谁在改、各是哪一版” | 同项目一次 file_status_batch(addresses=[…])。只查一份用 file_status。unknown 不能视作空闲。 |
 | “继续之前的联改” | 已知会话编号用 edit_status(session_id)，只有原组地址时用 edit_status(addresses=[…])，不要重新取稿。 |
-| “把这一反和二反按新表一起改了传回” | 同项目一次 begin_edit，全部 ready 后只改 local_path，关闭后一次 commit_edit。逐项核验。 |
+| “把这一反和二反按新表一起改了传回” | 同项目一次 begin_edit，只改 ready 项的 local_path，按会话提交。逐项核验。 |
 | “把我改好的两份发上去” | 直接用原地址与本地稿 prepare_upload_batch(submit=true)，不另拿蓝锁。只看预检时保留默认 false。 |
 | “等他改完告诉我” | wait_edit(mode="notify")，不占位。要本人接手选 reserve，要 Agent 预改并接手选 edit，先读 queue。 |
 | “刚才上传超时了” | 查版本和原会话，保留未核实项。不要再次写入或换入口补传。 |
@@ -73,16 +73,17 @@ list_documents 只看当前目录一层。默认根目录 parent_id=0，页码�
 
 total 是本层筛选前总数，跨页筛选的 matched 是全部匹配数。include_counts=true 另返回 counts，含筛选前的 total、files、folders 及筛选后的 matched。brief=true 保留 counts 和 matched，省略明细，顶层 files、folders、file_states 仍只统计本页。没有匹配时看 counts 即可，无需再获取完整清单。
 
-## edit · 一次开始，一次提交
+## edit · 一次取稿，按确认范围回传
 
 示例请求为“把采购说明中报告期改为 2026 年上半年，更新云端原件”。
 
 1. 沿用目录项返回的完整地址。同项目一次调用 begin_edit，参数示例为 {"files":["rongda://10/2/0/30/demo.docx?version=V2"]}。这是写操作，会申请单人本地编辑蓝锁并将最新稿下载到本机。无需另调状态、手动锁或下载工具。
-遇到 blocked 先看 summary 和 items。preflight=available 表示预检通过但整批未加锁。occupied 看 owner、cloud_state 和 occupied_since。用户明确要求等待才按 next_action 调 wait_edit。existing_session 表示本机找到并核实了原会话，核对是否同一任务再沿用，不另加锁。建议动作不代表授权。
+默认先处理明确可用的文件。查看 skipped 中的占用人、下载失败原因。用户明确要求占用项排队时，同一次 begin_edit 传 queue_occupied=true，未指定时长时省略 timeout 和 hold_seconds。已返回 queue 则沿用 queue.job_id，不能重复排队。仅要求等待时可单独用 wait_edit。必须全套同时取稿时传 all_or_nothing=true。遇到 blocked 时查看 summary 和 items，未取稿的预检通过项并未加锁。existing_session 需要核对原任务再沿用。
 
-2. 仅当顶层 status 为 ready 才开始修改。保存 session_id，对照 items 中的 id、name、version 和 local_path。仅修改对应的 local_path，保持原格式、文件名和路径。工具不自动改写正文，也不会启动 Word。关闭编辑器，复核修改范围和文档可读性。
+2. 仅当顶层 status 为 ready 才开始修改。单一会话保存 session_id。多会话看 sessions 和每项 session_id，分组交付，不能跨会话覆盖。沿用副本先核对工作范围，对照 items 中的 id、name、version 和 local_path。仅修改对应的 local_path，保持原格式、文件名和路径。工具不自动改写正文，也不会启动 Word。关闭编辑器，复核修改范围和文档可读性。
 3. 用户已经要求回传时，调用 commit_edit，例如 {"session_id":"<上一步原值>","remark":"更新采购说明报告期"}。无需追加确认。要求先看效果时先展示修改并告知仍有锁。用户明确放弃时调用 abort_edit，保留本地副本。不要对会话副本走普通上传。
-4. 逐项核对。verified 表示版本、存储编号和大小已回读核实，报告 new_version。unchanged 表示内容字节不变，已释放蓝锁且未新增版本。completed 可能同时包含这两类结果。其他状态查 recover。
+4. 只确认部分文件时，将本轮选定的 items[].id 一起传入 file_ids。例如原会话有 5 份，前三份的文件行编号是 30、31、32，只调用一次 commit_edit(session_id, file_ids=[30,31,32])。只需保存关闭选中的副本。其余 2 份保留编辑锁和原路径，不用重新取稿或新建会话。只放弃某份用 abort_edit(session_id, file_ids=[33])。编号取自文件行，不能用清单序号或 docId。remarks 只填写选中项。正常情况下省略 file_ids 会处理所有尚未完成的文件，不能用 remarks 缩小范围。
+5. 逐项核对。verified 表示版本、存储编号和大小已回读核实，报告 new_version。unchanged 表示选中的文件字节不变，已释放蓝锁且未新增版本。partial 表示本轮已完成，remaining 留待继续编辑，待用户明确要求后再按原 session_id 回传。edit_status 的 pending_file_ids 列出尚未完成的文件。其他异常查 recover。
 
 持锁期间逐份预传修改过的文件。临时断链按 1、2、4、8 秒附近的随机间隔换连接重试。首轮中断的文件延后，在其余文件完成首轮后补传一轮。每份每轮默认最多 5 次尝试（含首次），RONGDA_COS_ATTEMPTS_PER_PASS 可调为 1～20 次。全部预传完成才登记文件。核验基准版本、文件身份、可写性和本人本次锁后，解锁并立即提交新版。这两次请求之间仍有竞争窗口。不要同时在其他客户端编辑同一文件。同账号可沿用同一蓝锁，锁时间无法识别所有人工编辑。
 
@@ -94,7 +95,7 @@ total 是本层筛选前总数，跨页筛选的 matched 是全部匹配数。in
 
 | 情境 | 调用顺序 | 交付前核对 |
 | --- | --- | --- |
-| 更新招股书、一反、二反并回传 | 同项目一次 begin_edit，按映射修改全部 ready 副本，保存关闭后一次 commit_edit | 逐份检查新版、锁、未修改项及异常。不要在会话外另行上传 |
+| 更新招股书、一反、二反并回传 | 同项目一次 begin_edit，按映射修改全部 ready 副本，保存关闭后每个会话一次 commit_edit | 逐份检查新版、锁、未修改项及异常。不要在会话外另行上传 |
 | 只取三份原件作核对 | download_selection(addresses=原地址数组, background=false, brief=true) | status 为 complete。摘要中用 directory 拼接各自的 relative_path，保留原始地址和版本作后续依据 |
 | 本地已有更新稿，并要新传一份附表 | 一次 prepare_upload_batch。清单中更新行使用 file_address，新增行使用 target_folder，都带 local_file | 明确上传才 submit=true。按清单顺序核对 id、version、status 和 crc64，部分失败只核查对应文件 |
 
@@ -112,20 +113,24 @@ total 是本层筛选前总数，跨页筛选的 matched 是全部匹配数。in
 
 同一项目的多个已有文件传给同一个 begin_edit。示例为 {"files":["rongda://10/2/0/30/demo.docx?version=V2","rongda://10/2/0/31/table.xlsx?version=V4"]}。跨项目分开，重复行或指向同一实体的条目先去重。
 
-整批预检通过才开始取锁，最多四份并行。某一项开始失败会尝试释放本批可确认归属的锁。先看整体状态，再逐项看异常。不要编辑只完成一部分的会话。
+明确占用时先取其余稿。下载临时中断，会在原锁下重新取下载地址再试一次。单份仍失败时确认本次锁归属并尝试释放，只编辑 ready 会话的 items。版本、身份、权限或写入结果不明时停止核实。all_or_nothing=true 时任一取稿失败会尝试释放本次确认取得的锁。
 
-保存完所有副本后调用一次 commit_edit。示例为 {"session_id":"<原值>","remarks":{"30":"补充供应商访谈结论","31":"更新采购金额汇总"}}。remarks 的键是返回的文件行 id 转成的字符串。未指定的项用 remark，默认“上传修订稿”。说明仅写实际改动，不加工具名，每项建议 8～12 字，最多 14 字，不含表情等扩展字符。
+下载自动合并同版本同路径的重复地址，冲突项单列，不擅自选版。普通批量上传仍整批预检。仅在用户允许分批且文稿相互独立时用 allow_partial=true，跳过已占用或新增同名的目标。核对 skipped 和 results，不能扩大预检通过的范围。该选项不适用于 commit_edit。
 
-整批核对并完成预传后各文件独立提交。已提交的文件不会随其他项失败而回滚。若只想更新部分文件，应在开始前选好范围，或保留其他副本原样。提交后不要整批重放。回复示例为“已更新采购说明至 V3。采购表未修改，已释放编辑锁。”
+保存并关闭本轮选定的副本后调用一次 commit_edit。示例为 {"session_id":"<原值>","file_ids":[30,31],"remarks":{"30":"补充供应商访谈结论","31":"更新采购金额汇总"}}。remarks 的键是返回的文件行 id 转成的字符串。未指定的项用 remark，默认“上传修订稿”。说明仅写实际改动，不加工具名，每项建议 8～12 字，最多 14 字，不含表情等扩展字符。
+
+本轮选中项全部核对并完成预传后分别提交。已提交的文件不会随其他项失败而回滚。预传中断时 selected_file_ids 固定本轮范围，安全续传不会扩大到剩余文件。cloud_mutated、preuploaded 和 to_upload 只描述本轮。登记、解锁或升版结果不明时停止核实，不自动重放。
 
 CLI 等价操作
 - edit begin "地址一" "地址二"
 - edit commit 会话编号 --remarks @绝对路径  （UTF-8 JSON 对象，结构同 remarks）
+- edit commit 会话编号 --file-ids 30 31 32
+- edit abort 会话编号 --file-ids 33
 - edit abort 会话编号
 
 ## queue · 等候编辑与预改
 
-用户要求等空闲才用 wait_edit。同项目多份文件可同时登记，后台等待整批空闲。单纯询问“谁在改”用 file_status；已有本地稿不得通过排队绕过版本冲突。排队支持的功能与文件提醒订阅相互独立。
+用户要求等空闲才用 wait_edit。同项目多份文件可同时登记，默认逐份取得并分别计时，必须整组空闲才取时传 all_or_nothing=true。一次查询组 job_id，核对 items 内的 child_id、状态和接手模式。整组 claim_edit_job 只接手当前 held 项，取消整组不影响已经接手的项。单纯询问“谁在改”用 file_status；已有本地稿不得通过排队绕过版本冲突。排队支持的功能与文件提醒订阅相互独立。
 
 1. 调用 wait_edit(files=[带版本地址])。默认 mode="edit"、timeout=10800（3 小时，0 为无限）、hold_seconds=600（取锁后保留 10 分钟，可调正整数）。只要改稿不要上传时用 draft_only=true。仅提醒用 notify，不下载、不取锁。本人要接手用 reserve，不预改。后台进程自己轮询，不在模型里用循环调用工具。
 2. 首先向用户报告文件、排队状态、截止时间、保留期与可选项。例如“正在等两份回复都空闲，最多等 3 小时。我先改独立副本，拿到最新版后再核对迁移。你也可以改成只改不传、只提醒、自己接手或调整时长。”若无具体改稿要求，只等候，不自行改正文。系统通知是否可见取决于系统设置。
@@ -145,7 +150,7 @@ CLI 等价命令：edit wait 地址1 地址2 --mode edit --timeout 10800 --hold-
 取锁或取消中（acquiring、cancelling）超过 120 秒无心跳时，用户要求放弃可调 cancel_edit_job 核对进程。进程在则等待，确认退出后转 attention，不自动解锁。拿到 session_id 先 edit_status，明确放弃才 abort_edit。只释放账号、版本和锁时间仍匹配的蓝锁。无法核实时请本人到桌面端确认。
 
 
-已有编号直接调用 edit_status(session_id)。只记得原组完整地址时，直接传 edit_status(addresses=[…])。部分重合、多个候选或锁变化不能直接接管。CLI 可用 edit status --addresses 地址1 地址2。编号遗失时调用 edit_status() 查本机当前账号未完结的会话，再传 session_id 核对云端。CLI 使用 edit status 或 edit status 会话编号。状态查询不解锁、不提交。MCP 和 CLI 在同一系统用户、同一登录下共用记录。不要把一次性上传预检编号当作编辑会话编号。
+已有编号直接调用 edit_status(session_id)。只记得原组完整地址时，直接传 edit_status(addresses=[…])。可以一起查多组完整会话。部分重合、同一文件多个候选或锁变化不能直接接管。CLI 可用 edit status --addresses 地址1 地址2。编号遗失时调用 edit_status() 查本机当前账号未完结的会话，再传 session_id 核对云端。CLI 使用 edit status 或 edit status 会话编号。状态查询不解锁、不提交。MCP 和 CLI 在同一系统用户、同一登录下共用记录。不要把一次性上传预检编号当作编辑会话编号。
 
 | 看到什么 | 应该怎么做 |
 | --- | --- |
@@ -153,6 +158,7 @@ CLI 等价命令：edit wait 地址1 地址2 --mode edit --timeout 10800 --hold-
 | conflict / VERSION_CONFLICT | 报告基准及云端版本，停止，不使用新地址强行重传。保留本地稿供合并。 |
 | LOCK_CHANGED、同名人工窗口或登录变化 | 停止，不接管人工编辑。核对原账号和客户端。 |
 | ready / locked | 整批 ready 且修改已核实时才首次提交。用户放弃时用 abort_edit。 |
+| partial | 本轮选中项已完成，核对 pending_file_ids，剩余文件沿用原会话。 |
 | staging / cos_ready / preupload_failed / preupload_blocked | 分别为预传中或中断、已预传、断链重试耗尽、预传受阻。仅会话 stage=preupload_cos 且 safe_to_retry=true 可原会话续传。旧记录没有该标记时勿重放。 |
 | registering / staged | 文件登记结果不明或已登记，均未证明新版写入。stage=register 或 publish 时不得重放。 |
 | acquiring / releasing / submitting / unverified | 中断或响应不明确。用 edit_status、list_versions 和 file_status 核对。matches_upload=true 表示当前版本匹配预传目标。不要重复提交或盲目解锁。 |

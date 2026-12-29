@@ -12,6 +12,7 @@ from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 
 import auth
+from control import parse_address
 import platform_store as store
 from documents import project, verify
 from folder_download import component, pages
@@ -46,12 +47,34 @@ def database():
         CREATE TABLE IF NOT EXISTS items (job TEXT, seq INTEGER, address TEXT, state TEXT, file TEXT,
             bytes INTEGER, error TEXT, PRIMARY KEY(job,seq));
         CREATE INDEX IF NOT EXISTS download_state ON items(job,state,seq);
+        CREATE TABLE IF NOT EXISTS download_counts (job TEXT PRIMARY KEY, duplicates INTEGER);
         """)
         yield db
 
 
+def selection(addresses):
+    """Collapse only exact decoded addresses. Never choose between two versions."""
+    unique={}
+    groups={}
+    for url in addresses:
+        key=parse_address(url)
+        if key in unique:
+            continue
+        unique[key]=url
+        groups.setdefault((key[0],key[1],key[3]),[]).append(key)
+    urls=[unique[keys[0]] for keys in groups.values()]
+    batch_targets(urls)
+    errors={}
+    for i,keys in enumerate(groups.values(),1):
+        if len(keys)>1:
+            versions=list(dict.fromkeys(k[-1] for k in keys))
+            reason="版本冲突 "+"/".join(versions) if len(versions)>1 else "名称或目录冲突"
+            errors[i]=reason+"，未下载。请核对后单独提供唯一地址。"
+    return urls,len(addresses)-len(unique),errors
+
+
 def start(addresses, destination="", background=False):
-    batch_targets(addresses)
+    addresses,duplicates,errors=selection(addresses)
     uid = owner(download=True)
     job = secrets.token_hex(12)
     base = Path(destination) if destination else store.downloads()
@@ -64,10 +87,11 @@ def start(addresses, destination="", background=False):
             "INSERT INTO jobs VALUES (?,?,?,?,?,?)",
             (job, uid, str(path), "queued", "", time.time()),
         )
-        db.executemany(
-            "INSERT INTO items VALUES (?,?,?,'pending',NULL,0,NULL)",
-            ((job, i, url) for i, url in enumerate(addresses, 1)),
-        )
+        if duplicates:
+            db.execute("INSERT INTO download_counts VALUES (?,?)",(job,duplicates))
+        db.executemany("INSERT INTO items VALUES (?,?,?,?,NULL,0,?)",
+                       ((job,i,url,"conflict" if i in errors else "pending",errors.get(i))
+                        for i,url in enumerate(addresses,1)))
         db.commit()
     launch(job, background)
     return manage("show", job)
@@ -291,7 +315,7 @@ def work(job):
             )
             db.commit()
         failed = db.execute(
-            "SELECT 1 FROM items WHERE job=? AND state='failed' LIMIT 1", (job,)
+            "SELECT 1 FROM items WHERE job=? AND state IN ('failed','conflict') LIMIT 1", (job,)
         ).fetchone()
         db.execute(
             "UPDATE jobs SET state=? WHERE id=? AND worker=? AND state='running'",
@@ -364,13 +388,16 @@ def _snapshot(db, job, uid, page):
         "SELECT state, COUNT(*), COALESCE(SUM(bytes),0) FROM items WHERE job=? GROUP BY state", (job,)
     ).fetchall()
     counts = {r[0]: r[1] for r in totals}
+    if "conflict" in counts:
+        counts["failed"]=counts.get("failed",0)+counts.pop("conflict")
+    duplicates=db.execute("SELECT duplicates FROM download_counts WHERE job=?",(job,)).fetchone()
     completed_bytes = sum(r[2] for r in totals if r[0] == "complete")
     items = db.execute(
         "SELECT seq,address,state,file,bytes,error FROM items WHERE job=? ORDER BY seq LIMIT 30 OFFSET ?",
         (job, (page - 1) * 30),
     )
     failures = db.execute(
-        "SELECT seq,address,file,error FROM items WHERE job=? AND state='failed' "
+        "SELECT seq,address,file,error FROM items WHERE job=? AND state IN ('failed','conflict') "
         "ORDER BY seq LIMIT 30 OFFSET ?",
         (job, (page - 1) * 30),
     )
@@ -382,6 +409,7 @@ def _snapshot(db, job, uid, page):
         job_id=job,
         status=result["state"],
         counts=counts,
+        duplicates=duplicates[0] if duplicates else 0,
         completed_bytes=completed_bytes,
         directory=result["dest"],
         page=page,

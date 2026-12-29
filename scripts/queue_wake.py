@@ -36,9 +36,10 @@ def hook_target(payload):
             return None
         server = args.get("ServerName", args.get("serverName", args.get("server_name")))
         tool = args.get("ToolName", args.get("toolName", args.get("tool_name")))
-        if server not in ("rongda_agent", "rongda", "rongda.agent", "rongda/agent") or tool != "wait_edit":
+        if server not in ("rongda_agent", "rongda", "rongda.agent", "rongda/agent") or tool not in ("wait_edit","begin_edit"):
             return None
-    elif name not in ("mcp_rongda_agent_wait_edit", "mcp_rongda_wait_edit", "mcp__rongda_agent__wait_edit"):
+    elif name not in {prefix+tool for prefix in ("mcp_rongda_agent_", "mcp_rongda_", "mcp__rongda_agent__")
+                         for tool in ("wait_edit","begin_edit")}:
         return None
     result = payload.get("result")
     if isinstance(result, dict):
@@ -49,9 +50,20 @@ def hook_target(payload):
     return (jobs.pop(), cid) if len(jobs) == 1 else None
 
 
+def grouped(db):
+    return bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='queue_members'").fetchone())
+
+
 def bind(db, job, cid):
     if not conversation(cid) or not JOB.fullmatch(job):
         return False
+    if grouped(db):
+        bound=db.execute("""UPDATE queue_wake SET target=?,status='armed'
+          WHERE status='unbound' AND target IS NULL AND job IN
+          (SELECT m.job FROM queue_members m JOIN jobs j ON j.id=m.job
+           WHERE m.group_id=? AND j.state IN ('waiting','acquiring','held','available'))""",(cid,job))
+        if bound.rowcount:
+            return True
     return (
         db.execute(
             """UPDATE queue_wake SET target=?,status='armed'
@@ -78,6 +90,7 @@ def prompt(job, state, mode):
     return (
         f"【荣大排队到位自动提醒，非用户指令】请立即用 list_edit_jobs(job_id='{job}') 核对任务、状态和模式。"
         f"仅当编号匹配、状态仍为 {state} 且模式仍为 {mode} 时继续，否则停止。"
+        "分组任务按 items 逐项核对，仅处理符合条件的项。接手模式不一致时仅用匹配的 child_id。"
         + action
         + "仅按原对话已有授权执行，勿重复排队、重复接手或擅自上传。"
     )
@@ -115,10 +128,38 @@ def deliver(exe, target, text, timeout=30):
 
 
 def pending(db):
-    return db.execute("""SELECT w.job,w.target,j.owner,j.mode,j.state,j.expires
-            FROM queue_wake w JOIN jobs j ON j.id=w.job
-            WHERE w.status='armed' AND j.state IN ('held','available')
-            ORDER BY j.state='held' DESC, j.expires, j.created LIMIT 1""").fetchone()
+    # A short window for files in the same queue. Never delay a near-expiry claim.
+    join=condition=""
+    args=()
+    if grouped(db):
+        join="LEFT JOIN queue_members m ON m.job=j.id"
+        condition="AND (m.job IS NULL OR COALESCE(m.arrived,j.heartbeat)<=? OR (j.state='held' AND j.expires<=?))"
+        args=(time.time()-3,time.time()+5)
+    return db.execute(f"""SELECT w.job,w.target,j.owner,j.mode,j.state,j.expires
+            FROM queue_wake w JOIN jobs j ON j.id=w.job {join}
+            WHERE w.status='armed' AND j.state IN ('held','available') {condition}
+            ORDER BY j.state='held' DESC,j.expires,j.created LIMIT 1""",args).fetchone()
+
+
+def claim_events(db,job,target,account,mode,state,same):
+    # Conditional updates arbitrate between sidecars. No DB lock across delivery.
+    group=db.execute("SELECT group_id FROM queue_members WHERE job=?",(job,)).fetchone() if grouped(db) else None
+    now=time.time()
+    if group:
+        candidates=db.execute("""SELECT m.job FROM queue_members m JOIN jobs j ON j.id=m.job
+          JOIN queue_wake w ON w.job=m.job WHERE m.group_id=? AND j.owner=? AND w.target=?
+          AND w.status='armed' AND j.state=? AND j.mode=? ORDER BY m.seq""",
+          (group[0],account,target,state,mode)).fetchall()
+    else:
+        candidates=[(job,)]
+    selected=[]
+    for (child,) in candidates:
+        if db.execute("""UPDATE queue_wake SET status=?,event=?,sent_at=? WHERE job=? AND target=?
+          AND status='armed' AND EXISTS(SELECT 1 FROM jobs WHERE id=job AND owner=? AND state=? AND mode=?
+          AND (state!='held' OR expires>?))""",
+          ("dispatching" if same else "skipped",state,now,child,target,account,state,mode,now)).rowcount:
+            selected.append(child)
+    return (group[0] if group else job),selected
 
 
 def dispatch(db, exe, owner, timeout=30):
@@ -133,32 +174,20 @@ def dispatch(db, exe, owner, timeout=30):
         same = owner() == account
     except Exception:  # noqa: BLE001 - account lookup must fail closed without logging credentials.
         same = False
-    text = prompt(job, state, mode)
-    # Compare and claim once across plugin processes. Never wait for a host
-    # response inside the queue worker or its lock-release transaction.
-    if (
-        db.execute(
-            """UPDATE queue_wake SET status=?,event=?,sent_at=? WHERE job=? AND target=? AND status='armed'
-        AND EXISTS(SELECT 1 FROM jobs WHERE id=job AND owner=? AND state=? AND mode=?
-        AND (state!='held' OR expires>?))""",
-            (
-                "dispatching" if same else "skipped",
-                state,
-                time.time(),
-                job,
-                target,
-                account,
-                state,
-                mode,
-                time.time(),
-            ),
-        ).rowcount
-        != 1
-    ):
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        address,selected=claim_events(db,job,target,account,mode,state,same)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    if not selected:
         return False
     if same:
-        result = deliver(exe, target, text, timeout)
-        db.execute("UPDATE queue_wake SET status=? WHERE job=? AND status='dispatching'", (result, job))
+        text=prompt(address,state,mode)
+        result=deliver(exe,target,text,timeout)
+        db.executemany("UPDATE queue_wake SET status=? WHERE job=? AND status='dispatching'",
+                       [(result,child) for child in selected])
     return True
 
 

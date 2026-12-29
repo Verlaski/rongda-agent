@@ -34,6 +34,8 @@ def database():
         db.execute("""CREATE TABLE IF NOT EXISTS queue_wake(
             job TEXT PRIMARY KEY REFERENCES jobs(id), target TEXT, status TEXT NOT NULL,
             event TEXT, sent_at REAL)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS queue_members(
+            group_id TEXT, job TEXT PRIMARY KEY, seq INTEGER, arrived REAL, UNIQUE(group_id,seq))""")
         yield db
 
 
@@ -95,15 +97,53 @@ def summary(r):
     return d
 
 
+def members(db, group, owner):
+    return db.execute("""SELECT j.* FROM queue_members m JOIN jobs j ON j.id=m.job
+                       WHERE m.group_id=? AND j.owner=? ORDER BY m.seq""",(group,owner)).fetchall()
+
+
+def group_summary(group, rows):
+    from collections import Counter
+    parts=[summary(r) for r in rows]
+    counts=Counter(p["status"] for p in parts)
+    first=next((p for state in ("held","waiting","acquiring","claiming","releasing","cancelling",
+                                 "attention","available") for p in parts if p["status"]==state),parts[0])
+    result=dict(first,job_id=group,grouped=True,counts=dict(counts),active=any(k in ACTIVE for k in counts),
+                items=[],tick=sum(p["tick"] for p in parts))
+    for key in ("session_id","checkpoint","expires"):
+        result.pop(key,None)
+    for p in parts:
+        info={k:p[k] for k in ("mode","status","message","deadline","expires","session_id","draft_only",
+                               "conversation_wake","warning","next_action","notification") if k in p}
+        result["items"].append(dict(p["items"][0],child_id=p["job_id"],**info))
+    if counts["held"]:
+        result["expires"]=min(p["expires"] for p in parts if p["status"]=="held")
+    result["message"]="逐份到位，同组可一次接手当前已取得的文件。未到位的继续等待。"
+    if not result["active"] and len(counts)>1:
+        result.update(status="partial",message="已结束，请逐份核对结果。")
+    return result
+
+
 def jobs(job_id=''):
     owner = doc_jobs.owner()
     with database() as db:
         if job_id:
-            return summary(lookup(db, job_id, owner))
-        rows=db.execute("SELECT * FROM jobs WHERE owner=? ORDER BY created DESC", (owner,))
+            rows=members(db,job_id,owner)
+            return group_summary(job_id,rows) if rows else summary(lookup(db,job_id,owner))
+        rows=db.execute("""SELECT j.*,m.group_id FROM jobs j LEFT JOIN queue_members m ON j.id=m.job
+                           WHERE j.owner=? ORDER BY j.created DESC""",(owner,))
         items=[]
+        seen=set()
         for r in rows:
-            if r['state'] in ACTIVE or len(items)<20:
+            group=r['group_id']
+            if group:
+                if group in seen:
+                    continue
+                seen.add(group)
+                parts=members(db,group,owner)
+                if len(items)<20 or any(p["state"] in ACTIVE for p in parts):
+                    items.append(group_summary(group,parts))
+            elif r['state'] in ACTIVE or len(items)<20:
                 items.append(summary(r))
         return dict(items=items)
 
@@ -115,7 +155,7 @@ def launch(job):
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **flags)
 
 
-def start(files, mode='edit', timeout=10800, hold_seconds=600, draft_only=False, *, wake_origin=None):
+def start(files, mode='edit', timeout=10800, hold_seconds=600, draft_only=False, *, wake_origin=None, all_or_nothing=False, expected_epoch=None):
     check(mode in MODES and type(timeout) is int and timeout>=0 and
           type(hold_seconds) is int and hold_seconds>0, '等待秒数须非负，保留秒数须为正整数')
     check(not draft_only or mode=='edit','只改不传限 Agent 编辑模式')
@@ -127,6 +167,7 @@ def start(files, mode='edit', timeout=10800, hold_seconds=600, draft_only=False,
     owner=doc_jobs.owner()
     targets=[]
     with documents.project(org,pid) as a:
+        check(expected_epoch is None or a.epoch==expected_epoch,"登录变化，未排队")
         for _,_,parent,i,name,v in parsed:
             row=a.file(parent,i)
             check(row['docName']==name and not row.get('isLink') and version(row)==v,
@@ -143,21 +184,27 @@ def start(files, mode='edit', timeout=10800, hold_seconds=600, draft_only=False,
             if r['state'] in ACTIVE:
                 check(not any((f['org'],f['pid'],f['doc']) in keys for f in json.loads(r['files'])),
                       '已有排队任务 '+r['id'])
-        db.execute("INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                   (job,owner,mode,'waiting',json.dumps(targets),now,now+timeout if timeout else 0,
-                    hold_seconds,0,'','','pending',now))
-        db.execute("INSERT INTO options VALUES(?,?,?,'',0)",(job,int(draft_only),now))
-        if wake_origin is not None:
-            # Only newly enrolled jobs can trigger the optional host adapter.
-            db.execute("INSERT INTO queue_wake(job,target,status) VALUES(?,?,?)",
-                       (job,wake_origin or None,"armed" if wake_origin else "unbound"))
+        split=len(targets)>1 and not all_or_nothing
+        batches=[[t] for t in targets] if split else [targets]
+        for seq,batch in enumerate(batches):
+            child='wait_'+secrets.token_hex(12) if split else job
+            db.execute("INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                       (child,owner,mode,'waiting',json.dumps(batch),now,now+timeout if timeout else 0,
+                        hold_seconds,0,'','','pending',now))
+            db.execute("INSERT INTO options VALUES(?,?,?,'',0)",(child,int(draft_only),now))
+            if split:
+                db.execute("INSERT INTO queue_members(group_id,job,seq) VALUES(?,?,?)",(job,child,seq))
+            if wake_origin is not None:
+                db.execute("INSERT INTO queue_wake(job,target,status) VALUES(?,?,?)",
+                           (child,wake_origin or None,"armed" if wake_origin else "unbound"))
         db.commit()
         try:
             launch(job)
         except Exception:
-            move(db,job,'waiting','failed',message='无法启动后台进程')
+            for row in members(db,job,owner) or [lookup(db,job,owner)]:
+                move(db,row["id"],'waiting','failed',message='无法启动后台进程')
             raise
-        return summary(lookup(db,job,owner))
+        return group_summary(job,members(db,job,owner)) if split else summary(lookup(db,job,owner))
 
 
 def notify(state, job):
@@ -189,7 +236,12 @@ $x.LoadXml('<toast><visual><binding template="ToastGeneric"><text>Rongda Agent</
 
 
 def announce(db,job,state):
-    result=notify(state,job)
+    if state in ("held","available"):
+        db.execute("UPDATE queue_members SET arrived=? WHERE job=?",(time.time(),job))
+    recent=db.execute("""SELECT 1 FROM queue_members me JOIN queue_members peer ON me.group_id=peer.group_id
+        JOIN jobs j ON j.id=peer.job WHERE me.job=? AND peer.job!=? AND peer.arrived>? AND j.state=?
+        AND j.notification='sent' LIMIT 1""",(job,job,time.time()-3,state)).fetchone()
+    result='coalesced' if recent else notify(state,job)
     db.execute('UPDATE jobs SET notification=? WHERE id=? AND state=?',(result,job,state))
 
 
@@ -231,7 +283,35 @@ def interrupted(db,r):
         return False
 
 
+def _apply_group(job_id,states,action):
+    owner=doc_jobs.owner()
+    with database() as db:
+        rows=members(db,job_id,owner)
+        if not rows:
+            return None
+        selected=[r for r in rows if r["state"] in states]
+        check(selected,"本组没有符合条件的排队文件，请核对最新进度")
+        if states==("held",):
+            check(len({r["mode"] for r in selected})==1,
+                  "接手模式不同，请按 child_id 分别接手")
+        outcomes=[]
+        errors=[]
+        for r in selected:
+            try:
+                outcomes.append(action(r["id"]))
+            except Exception as exc:
+                errors.append(dict(child_id=r["id"],message=str(exc)[:140] if isinstance(exc,ValueError)
+                                   else type(exc).__name__))
+        result=group_summary(job_id,members(db,job_id,owner))
+        if errors:
+            result.update(errors=errors,warning="部分操作未完成，逐项核对，勿重复接手。")
+        return result,outcomes
+
+
 def cancel(job_id):
+    grouped=_apply_group(job_id,("waiting","acquiring","cancelling","held"),cancel)
+    if grouped:
+        return grouped[0]
     owner=doc_jobs.owner()
     with database() as db:
         r=lookup(db,job_id,owner)
@@ -248,6 +328,22 @@ def cancel(job_id):
 
 
 def claim(job_id):
+    grouped=_apply_group(job_id,("held",),claim)
+    if grouped:
+        progress,claimed=grouped
+        if not claimed:
+            return progress
+        first=claimed[0]
+        sessions=[dict(session_id=s["session_id"],child_id=s["job_id"],draft_only=s["draft_only"],
+                       ids=[x["id"] for x in s["items"]]) for s in claimed]
+        rows=[dict(x,session_id=s["session_id"],draft_only=s["draft_only"]) for s in claimed for x in s["items"]]
+        result=dict(first,job_id=job_id,items=rows,sessions=sessions,queue=progress)
+        if len(sessions)>1:
+            result.pop("session_id",None)
+            result.pop("draft_only",None)
+        if progress.get("errors"):
+            result.update(errors=progress["errors"],warning=progress["warning"])
+        return result
     owner=doc_jobs.owner()
     with database() as db:
         r=lookup(db,job_id,owner)
@@ -266,7 +362,7 @@ def claim(job_id):
         return dict(data,job_id=job_id,mode=r['mode'])
 
 
-def poll(db, job, owner, api, files):
+def poll(db, job, owner, api, files, checked=None):
     r=lookup(db,job,owner)
     if r['state']!='waiting':
         return True
@@ -278,7 +374,7 @@ def poll(db, job, owner, api, files):
     opt=db.execute("SELECT * FROM options WHERE job=?",(job,)).fetchone()
     if opt and time.time()-opt['checked']>=1800:
         checkpoint(db,r,api,files)
-    states=control.states(api,[f['id'] for f in files])
+    states=checked if checked is not None else control.states(api,[f['id'] for f in files])
     if any(st['state']!='未锁定' for st in states.values()):
         move(db,job,'waiting','waiting',message='等待全部文件空闲')
         return False
@@ -330,8 +426,79 @@ def poll(db, job, owner, api, files):
 
 
 def work(job):
-    with worker_guard(job):
-        _work(job)
+    with worker_guard(job), database() as db:
+        group=db.execute("""SELECT j.owner FROM queue_members m JOIN jobs j ON j.id=m.job
+                            WHERE m.group_id=? LIMIT 1""",(job,)).fetchone()
+        if not group:
+            return _work(job)
+        # One poller per selection. Expirations must still run during a slow download.
+        from concurrent.futures import ThreadPoolExecutor
+        owner=group["owner"]
+        with ThreadPoolExecutor(1) as pool:
+            waiter=pool.submit(_wait_group,job,owner)
+            while True:
+                finished=waiter.done()
+                held=[r for r in members(db,job,owner) if r["state"]=="held"]
+                if finished and not held:
+                    return waiter.result()
+                for r in held:
+                    if time.time()>=r["expires"]:
+                        release(db,r,"expired")
+                    else:
+                        move(db,r["id"],"held","held")
+                time.sleep(1)
+
+
+def _group_error(db,job,owner,error):
+    r=lookup(db,job,owner)
+    if r["state"] in ("waiting","acquiring","cancelling"):
+        message=str(error)[:140] if isinstance(error,ValueError) else type(error).__name__
+        if move(db,job,r["state"],"attention",message=message):
+            announce(db,job,"attention")
+
+
+def _poll_group(db,group,owner,api):
+    waiting=[r for r in members(db,group,owner) if r["state"]=="waiting"]
+    if not waiting:
+        return False
+    documents.verify(api)
+    files={r["id"]:json.loads(r["files"]) for r in waiting}
+    ids=[f[0]["id"] for f in files.values()]
+    states={}
+    for pos in range(0,len(ids),100):
+        try:
+            states.update(control.states(api,ids[pos:pos+100]))
+        except RuntimeError:
+            pass  # Other pages and expiring waits can still make progress.
+    for row in waiting:
+        job=row["id"]
+        fid=files[job][0]["id"]
+        try:
+            if fid not in states and not (row["deadline"] and time.time()>=row["deadline"]):
+                move(db,job,"waiting","waiting",message="状态查询中断，稍后重查")
+                continue
+            with worker_guard(job):
+                poll(db,job,owner,api,files[job],{fid:states.get(fid,{"state":"状态未知"})})
+        except Exception as exc:
+            if isinstance(exc,RuntimeError) and move(db,job,"waiting","waiting",message="网络异常，稍后重新查询"):
+                continue
+            _group_error(db,job,owner,exc)
+    return any(r["state"]=="waiting" for r in members(db,group,owner))
+
+
+def _wait_group(group,owner):
+    with database() as db:
+        rows=members(db,group,owner)
+        first=json.loads(rows[0]["files"])[0]
+        try:
+            check(doc_jobs.owner()==owner,"登录已变化")
+            with documents.project(first["org"],first["pid"]) as api:
+                check(doc_jobs.owner()==owner,"登录已变化")
+                while _poll_group(db,group,owner,api):
+                    time.sleep(2 if time.time()-rows[0]["created"]<300 else 6)
+        except Exception as exc:
+            for r in rows:
+                _group_error(db,r["id"],owner,exc)
 
 
 def _work(job):
@@ -388,6 +555,9 @@ def checkpoint(db,r,api,files):
 
 
 def adjust(job_id,mode=None,timeout=None,draft_only=None,hold_seconds=None):
+    grouped=_apply_group(job_id,("waiting",),lambda child:adjust(child,mode,timeout,draft_only,hold_seconds))
+    if grouped:
+        return grouped[0]
     owner=doc_jobs.owner()
     with database() as db:
         db.execute('BEGIN IMMEDIATE')
@@ -417,6 +587,10 @@ def draft_info(job,x):
 
 
 def preview(job_id):
+    grouped=_apply_group(job_id,("waiting",),preview)
+    if grouped:
+        progress,parts=grouped
+        return dict(progress,drafts=[x for p in parts for x in p.get("drafts",[])])
     import shutil
     owner=doc_jobs.owner()
     with database() as db:

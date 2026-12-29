@@ -1,6 +1,6 @@
 """Per-user, cross-process native editing. No credentials or document bytes in receipts."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from pathlib import Path
 import hashlib
 import json
@@ -75,19 +75,49 @@ def load(sid):
     return s
 
 
-def report(s, status, *, retry=False):
+def batch_items(s):
+    """A durable in-flight selection, distinct from the full session journal."""
+    if "batch_ids" not in s:
+        return s["items"]
+    ids=s["batch_ids"]
+    check(isinstance(ids,list) and ids and all(type(i) is int and i>0 for i in ids)
+          and len(set(ids))==len(ids),"会话提交范围异常，先核对原会话")
+    wanted=set(ids)
+    rows=[x for x in s["items"] if x["id"] in wanted]
+    check([x["id"] for x in rows]==ids,"会话提交范围不匹配，禁止重放")
+    return rows
+
+
+def report(s, status, *, retry=False, selection=None, action_name=None):
     keys = ("id","parent","name","version","status","local_path","new_version","remark","crc64","message",
             "cloud_version","cloud_state","matches_upload","lock_time","origin_warning","cos_attempts",
-            "preflight","reason","owner","lock_type","occupied_since")
+            "preflight","reason","owner","lock_type","occupied_since","download_attempts")
+    scope=batch_items(s) if selection is None else selection
     progress = {}
+    rows=scope
+    if status=="inspected":
+        rows=s["items"]
+    elif status=="existing_session":
+        rows=[x for x in s["items"] if x["status"] not in DONE]
+    if status=="inspected" or s.get("stage")=="partial" or len(scope)!=len(s["items"]):
+        pending=[x for x in s["items"] if x["status"] not in DONE]
+        progress["pending_file_ids"]=[x["id"] for x in pending]
+        if s.get("stage")=="partial":
+            progress["session_status"]="partial"
+        if selection is not None or "batch_ids" in s:
+            selected={x["id"] for x in scope}
+            progress["selected_file_ids"]=[x["id"] for x in scope]
+            progress["remaining"]=[rdapi.pick(x,"id","name","version","status","local_path")
+                                   for x in pending if x["id"] not in selected]
+            progress["operation"]=action_name or ("abort" if s.get("stage")=="abort" else "commit")
     if s.get("stage"):
         progress.update(stage=s["stage"], safe_to_retry=retry)
         if s["stage"] == PREUPLOAD:
             # Only temporary COS objects can exist here. No /doc/insert or version writes.
-            progress.update(cloud_mutated=False, preuploaded=sum(x["status"]=="cos_ready" for x in s["items"]),
-                            to_upload=sum(x.get("changed",False) for x in s["items"]))
+            progress.update(cloud_mutated=False, preuploaded=sum(x["status"]=="cos_ready" for x in scope),
+                            to_upload=sum(x.get("changed",False) for x in scope))
     # A hint never authorizes a write or a handoff.
-    action = {"completed":"done","aborted":"done","ready":"edit_local","handed_off":"manual",
+    action = {"completed":"done","aborted":"done","ready":"edit_local","partial":"edit_local","handed_off":"manual",
               "attention":"edit_status","blocked":"review","inspected":"review"}.get(status,"review")
     review=status in ("attention","inspected") and (
         s.get("stage") in ("register","publish") or
@@ -99,7 +129,7 @@ def report(s, status, *, retry=False):
     # request. An uncertain write needs reconciliation, not a second commit.
     progress.update(next_action=action,requires_user_approval=review,requires_manual_review=review)
     items=[]
-    for x in s["items"]:
+    for x in rows:
         item=rdapi.pick(x,*keys)
         if x.get("cos_error") and x["status"] in ("preupload_failed","preupload_blocked"):
             item.update(x["cos_error"])
@@ -191,11 +221,12 @@ def lookups(api,items):
     return upload_core.PhaseLookups(api,targets)
 
 
-def waves(s,api,run,fn):
+def waves(s,api,run,fn,*,selection=None):
     """Never retain page or lock data for items still waiting for a worker."""
     ok=True
-    for start in range(0,len(s["items"]),WORKERS):
-        group=s["items"][start:start+WORKERS]
+    rows=batch_items(s) if selection is None else selection
+    for start in range(0,len(rows),WORKERS):
+        group=rows[start:start+WORKERS]
         if not run(s,group,partial(fn,lookup=lookups(api,group))):
             ok=False
     return ok
@@ -212,7 +243,10 @@ def parallel(s, items, fn, *, api, workers):
             msg = str(exc)[:180] if isinstance(exc,(ValueError,RuntimeError)) else type(exc).__name__
             phase = x["status"]
             if phase not in DONE:
-                if phase in ("acquiring","releasing","submitting"):
+                if phase=="checked" and fn is acquire:
+                    # No intent to send a lock request was persisted. This cannot own a lock.
+                    phase="not_started"
+                elif phase in ("acquiring","releasing","submitting"):
                     phase = "unverified"
                 elif "VERSION_CONFLICT" in msg or "LOCK_CHANGED" in msg or "文件身份" in msg:
                     phase = "conflict"
@@ -244,14 +278,13 @@ def _preflight(s,x,a,checks,lookup,fields):
     check(base_identity(s,dict(x,doc=r["docId"],rfs=r["rfsId"])).matches(r), "文件身份或路径已变化")
     # A partial batch status is not proof that a file is free. Re-query such
     # rows individually and always obtain fresh individual evidence at acquire.
-    fields.update(reason="STATUS_UNKNOWN")
+    fields.update(reason="STATUS_UNKNOWN",candidate_doc=r["docId"])
     ids=[fid for group in lookup.targets.values() for fid in group]
     states=lookup.once("states",lambda:control.states(a,ids))
     st=control.live(a,r,states[x["id"]])
     fields.update(cloud_state=st["state"],cloud_version=version(r))
     if st.get("lockState") is True:
-        fields.update(preflight="occupied",reason="FILE_OCCUPIED",owner=st.get("userName"),
-                      lock_type=st.get("lockType"),occupied_since=st.get("lockTime"))
+        fields.update(occupancy(st))
         raise ValueError(f"无法取稿，{st.get('userName') or '占用人未返回'} · {st['state']}")
     check(st["state"]=="未锁定","无法确认锁状态，未取稿")
     fields.update(reason="NOT_WRITABLE")
@@ -285,8 +318,33 @@ def blocked_preflight(s):
                 next_action="wait_edit" if wait else "review",requires_user_approval=wait)
 
 
+def occupancy(st):
+    return dict(preflight="occupied",reason="FILE_OCCUPIED",owner=st.get("userName"),
+                cloud_state=st["state"],lock_type=st.get("lockType"),occupied_since=st.get("lockTime"))
+
+
+def download_locked(s,x,a,r,folder):
+    # The underlying transfer already retries curl. Renew its URL once, never the lock.
+    for attempt in (1,2):
+        save(s,x,download_attempts=attempt)
+        try:
+            return Path(a.download(r,folder)["file"])
+        except Exception as exc:
+            transient=isinstance(exc,(TimeoutError,ConnectionError,rdapi.httpx.TransportError)) or (
+                isinstance(exc,(RuntimeError,ValueError)) and re.search(
+                    r"(?:curl 错误码 (?:6|7|18|28|35|52|55|56)|请求异常 (?:ConnectError|ReadError|\w*Timeout))$",str(exc)))
+            if not transient or attempt==2:
+                save(s,x,reason="DOWNLOAD_FAILED")
+                raise
+            time.sleep(1)
+            r,_=evidence(s,x,a)
+            check(not manual_open(x["name"]),"检测到人工编辑窗口")
+
+
 def acquire(s,x,a):
     r,st = evidence(s,x,a,locked=False)
+    if st.get("lockState") is True:
+        save(s,x,**occupancy(st))
     control.writable(a,r,st)
     check(not manual_open(x["name"]), "已有人工编辑窗口")
     save(s,x,status="acquiring")
@@ -299,7 +357,7 @@ def acquire(s,x,a):
           st.get("lockTime"), "无法确认本次蓝锁，请核查")
     save(s,x,status="locked",lock_time=st["lockTime"])
     folder = root()/s["session_id"]/str(x["id"])
-    p = Path(a.download(r,folder)["file"])
+    p = download_locked(s,x,a,r,folder)
     with p.open("rb") as f:
         digest=hashlib.file_digest(f,"sha256").hexdigest()
     evidence(s,x,a)
@@ -344,44 +402,123 @@ def _matches(api,org,pid,requested):
             yield old
 
 
-def find_session(api,org,pid,requested):
-    """Bind only the exact local set, within one login. Never inherit a lock by account alone."""
+def _retire_unissued(s):
+    """Old versions left pre-lock rows checked after a failed acquire. Caller owns busy."""
+    if s.get("stage") or s.get("queue_job"):
+        return
+    for x in s["items"]:
+        if x["status"] in ("checking","checked") and not x.get("lock_time") and not x.get("local_path"):
+            save(s,x,status="not_started",message="未发出取锁请求，已结束")
+
+
+def _signature(x):
+    return x["parent"],x["id"],x["name"],x["version"]
+
+
+def _combine(requested, reports, fresh=None):
+    """Only combine receipts. Never move a draft or give a session rights over another."""
+    if not reports:
+        return fresh
+    if not fresh and len(reports)==1 and len(reports[0]["items"])==len(requested):
+        return reports[0]
+    members={}
+    sessions=[]
+    for group in reports+([fresh] if fresh else []):
+        new=group is fresh
+        sid=group["session_id"]
+        sessions.append(dict(session_id=sid,source="new" if new else "existing",
+                             ids=[x["id"] for x in group["items"]],draft_only=group["draft_only"]))
+        for row in group["items"]:
+            members[row["id"]]=dict(row,session_id=sid,reused=not new,draft_only=group["draft_only"])
+    base=dict(fresh or reports[0])
+    if len(sessions)>1:
+        base.pop("session_id",None)
+        base.pop("draft_only",None)
+    missing=[dict(x,status="not_started",reason="NO_SESSION") for x in requested
+             if x["id"] not in members and not fresh]
+    base.update(sessions=sessions,items=[members[x["id"]] for x in requested if x["id"] in members],
+                reused=sum(len(r["items"]) for r in reports),requires_user_approval=True,
+                next_action="review_existing")
+    if missing:
+        base["skipped"]=missing
+    return base
+
+
+def find_session(api,org,pid,requested,*,start=None,strict=False):
+    """Reuse whole, independently verified sessions only. A subset cannot authorize a larger commit."""
     found=list(_matches(api,org,pid,requested))
     if not found:
-        return None
+        return start(requested) if start else None
     documents.verify(api)
-    def signature(rows):
-        return {(x["parent"],x["id"],x["name"],x["version"]) for x in rows}
+    wanted={_signature(x) for x in requested}
+    covered=set()
+    finished={}
+    reports=[]
     def blocked(reason,message,**extra):
         return dict(view="edit",logged_in=True,project=found[0]["project"],status="blocked",
                     reason=reason,locks_acquired=0,next_action="edit_status",requires_user_approval=False,
                     items=[dict(x,status="not_started",message=message) for x in requested],**extra)
-    if len(found)!=1 or signature(found[0]["items"])!=signature(requested):
-        return blocked("SESSION_OVERLAP","与未完成会话部分重合，请核对原会话",
-                       session_ids=[s["session_id"] for s in found])
-    sid=found[0]["session_id"]
-    with exclusive(root()/sid/"busy"):
-        s=load(sid)
-        actor(s,api)
-        if s.get("queue_job"):
-            result=blocked("QUEUE_PENDING","排队任务尚未交接，请查排队进度",queue_job=s["queue_job"])
-            result["next_action"]="list_edit_jobs"
-            return result
-        if s.get("stage") or not all(x["status"]=="ready" for x in s["items"]):
-            return blocked("CHECK_SESSION","原会话未结束，请按编号核实进度，勿重新取稿",session_id=sid)
-        for x in s["items"]:
-            try:
-                evidence(s,x,api)
-                local(s,x)
-                check(not manual_open(x["name"]),"检测到人工编辑窗口")
-            except Exception as exc:
-                return blocked("SESSION_UNVERIFIED",str(exc)[:150] if isinstance(exc,ValueError)
-                               else "原锁或原稿无法核实",session_id=sid)
-        return dict(report(s,"existing_session"),reason="EXISTING_SESSION",locks_acquired=0,
-                    next_action="review_existing",requires_user_approval=True)
+    with ExitStack() as guards:
+        for old in sorted(found,key=lambda g:g["session_id"]):
+            sid=old["session_id"]
+            guards.enter_context(exclusive(root()/sid/"busy"))
+            s=load(sid)
+            actor(s,api)
+            if start:
+                _retire_unissued(s)
+            active=[x for x in s["items"] if x["status"] not in DONE]
+            if not active:
+                continue
+            group={_signature(x) for x in active}
+            if not group<=wanted or covered & group:
+                return blocked("SESSION_OVERLAP","请按完整会话核对，不能用部分文件代表整组",
+                               session_ids=[g["session_id"] for g in found])
+            if s.get("queue_job"):
+                result=blocked("QUEUE_PENDING","排队任务尚未交接，请查排队进度",queue_job=s["queue_job"])
+                result["next_action"]="list_edit_jobs"
+                return result
+            if s.get("stage") not in (None,"partial") or not all(x["status"]=="ready" for x in active):
+                return blocked("CHECK_SESSION","原会话未结束，请按编号核实进度，勿重新取稿",session_id=sid)
+            for x in active:
+                try:
+                    evidence(s,x,api)
+                    local(s,x)
+                    check(not manual_open(x["name"]),"检测到人工编辑窗口")
+                except Exception as exc:
+                    return blocked("SESSION_UNVERIFIED",str(exc)[:150] if isinstance(exc,ValueError)
+                                   else "原锁或原稿无法核实",session_id=sid)
+            reports.append(dict(report(s,"existing_session"),reason="EXISTING_SESSION",locks_acquired=0,
+                                next_action="review_existing",requires_user_approval=True))
+            covered.update(group)
+            if s.get("stage")=="partial":
+                for x in s["items"]:
+                    if x["status"] in DONE and _signature(x) in wanted:
+                        finished[_signature(x)]=dict(rdapi.pick(x,"id","name","version","status","new_version"),
+                                                     session_id=sid)
+        # An original group may be supplied again after a partial commit. Never
+        # reacquire a released unchanged file just to recover the other drafts.
+        for signature in covered:
+            finished.pop(signature,None)
+        requested=[x for x in requested if _signature(x) not in finished]
+        remaining=[x for x in requested if _signature(x) not in covered]
+        fresh=start(remaining) if remaining and start else None
+        if fresh and fresh["status"]!="ready":
+            if reports:
+                if not strict and fresh.get("reason")=="FILE_OCCUPIED" and all(
+                        x.get("preflight")=="occupied" for x in fresh["items"]):
+                    result=_combine(requested,reports)
+                    result["skipped"]=fresh["items"]
+                    return result
+                fresh["existing_sessions"]=reports
+            return fresh
+        result=_combine(requested,reports,fresh) if (reports or fresh) else None
+        if result and finished:
+            result["previously_finished"]=list(finished.values())
+        return result
 
 
-def begin(files, *, queue_job="", expected=None, sid=None, epoch=None, active=None):
+def begin(files, *, queue_job="", expected=None, sid=None, epoch=None, active=None, all_or_nothing=False,
+          queue_occupied=False, queue_options=None):
     org,pid,items=parse_files(files)
     if expected:
         for x,f in zip(items,expected,strict=True):
@@ -391,33 +528,107 @@ def begin(files, *, queue_job="", expected=None, sid=None, epoch=None, active=No
         project=next((p["name"] for p in a.projects() if str(p["id"])==str(pid)),None)
         check(project,"项目不可见")
         sid=sid or "edit_"+secrets.token_hex(12)
-        s=dict(session_id=sid,queue_job=queue_job,org=org,pid=pid,account=a.h["crmId"],user=a.h["userId"],
-               epoch=a.epoch,project=project,items=items)
-        folder=root()/sid
         root().mkdir(parents=True,exist_ok=True,mode=0o700)
-        with exclusive(root()/"begin.lock"):
-            if not queue_job:
-                existing=find_session(a,org,pid,items)
-                if existing is not None:
-                    return existing
+        def start(rows):
+            s=dict(session_id=sid,queue_job=queue_job,org=org,pid=pid,account=a.h["crmId"],user=a.h["userId"],
+                   epoch=a.epoch,project=project,items=rows)
+            folder=root()/sid
             folder.mkdir(mode=0o700)
             with exclusive(folder/"busy"):
-                return _begin_locked(s,items,a,run,checks,active)
+                return _begin_locked(s,rows,a,run,checks,active,all_or_nothing or bool(queue_job))
+        with exclusive(root()/"begin.lock"):
+            if queue_job:
+                return start(items)
+            result=find_session(a,org,pid,items,start=start,strict=all_or_nothing)
+        # A file can become free immediately. Do not launch a competing worker
+        # until the process-wide begin guard has been released.
+        if queue_occupied:
+            _enqueue(result,files,items,a,all_or_nothing,queue_options or {})
+        return result
 
 
-def _begin_locked(s,items,a,run,checks,active):
+def _enqueue(result,files,items,api,strict,options):
+    import edit_queue
+    if result["status"] in ("ready","existing_session"):
+        rows=result.get("skipped",[])
+    elif result.get("reason")=="FILE_OCCUPIED":
+        rows=result["items"]
+    else:
+        return
+    ids={x["id"] for x in rows if x.get("reason")=="FILE_OCCUPIED" or
+         (strict and x.get("preflight")=="available")}
+    if not ids:
+        return
+    try:
+        documents.verify(api)
+        result["queue"]=edit_queue.start([url for x,url in zip(items,files) if x["id"] in ids],
+                                         all_or_nothing=strict,expected_epoch=api.epoch,**options)
+        if result["status"]=="blocked":
+            result.update(next_action="list_edit_jobs",requires_user_approval=False)
+    except Exception as exc:
+        # A queue failure must never hide the newly acquired drafts.
+        result["queue_error"]=str(exc)[:180] if isinstance(exc,ValueError) else type(exc).__name__
+        if result["status"]=="blocked":
+            result.update(next_action="list_edit_jobs",requires_user_approval=False)
+
+
+def _begin_locked(s,items,a,run,checks,active,strict):
     save(s)
-    if not waves(s,a,run,partial(preflight,checks=checks)) or len({x.get("doc") for x in items})!=len(items):
+    passed=waves(s,a,run,partial(preflight,checks=checks))
+    docs=[x.get("doc",x.get("candidate_doc")) for x in items]
+    checked=[x for x in items if x["status"]=="checked"]
+    occupied=[x for x in items if x.get("reason")=="FILE_OCCUPIED"]
+    duplicates={doc for doc in docs if doc is not None and docs.count(doc)>1}
+    can_split=not strict and checked and occupied and len(checked)+len(occupied)==len(items)
+    if duplicates or (not passed and not can_split):
+        if duplicates:
+            for x,doc in zip(items,docs):
+                if doc in duplicates:
+                    x.update(preflight="unknown",reason="DUPLICATE_TARGET",status="not_started",
+                             message="同一原稿重复，需去重")
         return blocked_preflight(s)
     if active and not active():
         for x in items:
             x.update(status="not_started")
         save(s)
         return report(s,"stopped")
-    if not run(s,items,acquire):
-        run(s,[x for x in items if x["status"] in ("locked","ready")],cancel)
+    for x in occupied:
+        x.update(status="not_started")
+    save(s)
+    ok=run(s,checked,acquire)
+    if not ok:
+        if all(x.get("reason")=="FILE_OCCUPIED" and x["status"]=="not_started" for x in items):
+            return blocked_preflight(s)
+        # Unknown lock ownership, permission/identity changes or an uncertain write
+        # are never downgraded to an ordinary skip.
+        recoverable=not strict and any(x["status"]!="ready" for x in checked) and all(
+            x["status"]=="ready" or
+            (x["status"]=="not_started" and x.get("reason")=="FILE_OCCUPIED") or
+            (x["status"]=="locked" and x.get("reason")=="DOWNLOAD_FAILED") for x in checked)
+        if recoverable:
+            try:
+                actor(s,a)
+            except Exception:
+                return report(s,"attention")
+            failed=[x for x in checked if x["status"]=="locked"]
+            if not run(s,failed,cancel):
+                run(s,[x for x in checked if x["status"]=="ready"],cancel)
+                return report(s,"attention")
+        else:
+            run(s,[x for x in checked if x["status"] in ("locked","ready")],cancel)
+            return report(s,"attention")
+    ready=[x for x in items if x["status"]=="ready"]
+    if not ready:
+        if all(x.get("reason")=="FILE_OCCUPIED" for x in items):
+            return blocked_preflight(s)
         return report(s,"attention")
-    return report(s,"ready")
+    if len(ready)==len(items):
+        return report(s,"ready")
+    skipped=[x for x in report(s,"ready")["items"] if x["status"]!="ready"]
+    # Never let finish/abort operate on a skipped row, even after a process restart.
+    s["items"]=ready
+    save(s)
+    return dict(report(s,"ready"),skipped=skipped,locks_acquired=len(ready))
 
 
 def local(s,x):
@@ -446,7 +657,7 @@ def can_resume(s):
     return s.get("stage")==PREUPLOAD and all(
         x["status"] in PREUPLOAD_STATES and "digest" in x and "target" not in x
         and (x["status"]!="cos_ready" or (x.get("cos_key") and x.get("md5") and x.get("size")))
-        for x in s["items"])
+        for x in batch_items(s))
 
 
 def attempts_per_pass():
@@ -507,7 +718,8 @@ def stage(s,x,a,*,origins,checks,limit,pass_no):
 def preupload(s,a,run,checks,origins):
     """Serial transfers. A transport failure may defer a file, never a failed guard."""
     limit=attempts_per_pass()
-    pending=[x for x in s["items"] if x["changed"] and x["status"]!="cos_ready"]
+    scope=batch_items(s)
+    pending=[x for x in scope if x["changed"] and x["status"]!="cos_ready"]
     for pass_no in (1,2):
         if not pending:
             break
@@ -524,9 +736,9 @@ def preupload(s,a,run,checks,origins):
     if pending:
         retry=can_resume(s) and waves(s,a,run,partial(last_check,origins=origins,checks=checks))
         return report(s,"attention",retry=retry)
-    check(all(not x["changed"] or x["status"]=="cos_ready" for x in s["items"]),
+    check(all(not x["changed"] or x["status"]=="cos_ready" for x in scope),
           "仍有修订稿未完成预传，禁止登记")
-    if any(x.get("cos_errors") for x in s["items"]):
+    if any(x.get("cos_errors") for x in scope):
         # Earlier files may have changed during backoff for a later one.
         if not waves(s,a,run,partial(last_check,origins=origins,checks=checks)):
             return report(s,"attention")
@@ -583,24 +795,69 @@ def publish(s,x,a,*,origins,checks):
          message="" if st["state"]=="未锁定" else "新版已核实，当前有占用或状态未知，不再解锁")
 
 
-def finish(session_id, *, abort=False, remark="", remarks=None, queue_job=""):
+def select_pending(s,file_ids,abort):
+    pending=[x for x in s["items"] if x["status"] not in DONE]
+    if file_ids is not None:
+        check(isinstance(file_ids,list) and file_ids and all(type(i) is int and i>0 for i in file_ids),
+              "file_ids 需为非空正整数数组，请用取稿回执中的文件行 id")
+        ids=set(file_ids)
+        check(len(ids)==len(file_ids),"file_ids 不能重复")
+        check(ids<={x["id"] for x in pending},"文件不属于本会话或已完成，请核对 pending_file_ids")
+        pending=[x for x in pending if x["id"] in ids]
+    if s.get("stage")==PREUPLOAD:
+        frozen=batch_items(s)
+        if file_ids is not None:
+            check([x["id"] for x in pending]==[x["id"] for x in frozen],
+                  "预传中断，请按原 selected_file_ids 续传或放弃本轮，不能更换范围")
+        if not abort:
+            return frozen
+    check(pending,"已无待处理文件，请查 edit_status，勿重复操作")
+    return pending
+
+
+def start_batch(s,items,stage_name):
+    # Write the phase and its exact scope together before any side effect.
+    if len(items)!=len(s["items"]):
+        s["batch_ids"]=[x["id"] for x in items]
+    else:
+        s.pop("batch_ids",None)
+    s["stage"]=stage_name
+    save(s)
+
+
+def close_batch(s,items,*,abort=False):
+    check(all(x["status"] in DONE for x in items),"本轮仍有文件未核实")
+    partial=any(x["status"] not in DONE for x in s["items"])
+    s.pop("batch_ids",None)
+    s["stage"]="partial" if partial else ("abort" if abort else "completed")
+    save(s)
+    return report(s,"partial" if partial else ("aborted" if abort else "completed"),
+                  selection=items,action_name="abort" if abort else "commit")
+
+
+def finish(session_id, *, abort=False, remark="", remarks=None, queue_job="", file_ids=None):
     s=load(session_id)
     with exclusive(root()/session_id/"busy"):
         s=load(session_id)
         check(s.get("queue_job","")==queue_job or (abort and not queue_job and queue_recoverable(s)),
               "排队保留中，用 claim_edit_job 接手或 cancel_edit_job 取消")
-        items=s["items"]
+        items=select_pending(s,file_ids,abort)
         if abort:
-            eligible=[x for x in items if x["status"] in PREUPLOAD_STATES | {"locked","staged","preupload_blocked","registering"}]
-            check(eligible,"无可自动释放的会话项，请查 edit_status，勿重复操作")
-            s["stage"]="abort"
-            save(s)
+            check(s.get("stage") not in ("register","publish"),
+                  "登记或提交结果未核实，请人工核对版本和锁，不自动解锁")
+            eligible=[x for x in items if x["status"] in PREUPLOAD_STATES | {"locked","preupload_blocked"}]
+            check(eligible and (file_ids is None or len(eligible)==len(items)),
+                  "无可自动释放的会话项或选定项存在异常，请查 edit_status，勿重复操作")
+            start_batch(s,items,"abort")
             with operation(s["org"],s["pid"]) as (_,run,_):
                 run(s,eligible,cancel)
-            return report(s,"aborted" if all(x["status"] in DONE for x in items) else "attention")
+            if not all(x["status"] in DONE for x in items):
+                return report(s,"attention")
+            return close_batch(s,items,abort=True)
         check(not s.get("draft_only"),"本会话只改不传，请保留本地稿并用 abort_edit 释放锁")
         resume=can_resume(s)
-        check(resume or ("stage" not in s and all(x["status"]=="ready" for x in items)),
+        check(resume or (s.get("stage") in (None,"partial") and "batch_ids" not in s and
+                         all(x["status"]=="ready" for x in s["items"] if x["status"] not in DONE)),
               "不是可提交或可续传的会话，先查 edit_status，不重复提交")
         remarks={} if remarks is None else remarks
         check(isinstance(remarks,dict) and set(remarks)<={str(x["id"]) for x in items},
@@ -626,10 +883,9 @@ def finish(session_id, *, abort=False, remark="", remarks=None, queue_job=""):
                 # Drain the in-flight group, never start another after an uncertain write.
                 task=partial(fn,origins=origins,checks=checks)
                 return all(run(s,items[i:i+WORKERS],task) for i in range(0,len(items),WORKERS))
-            if not waves(s,a,run,partial(inspect_draft,origins=origins,checks=checks)):
-                return report(s,"blocked")
-            s["stage"]=PREUPLOAD
-            save(s)
+            if not waves(s,a,run,partial(inspect_draft,origins=origins,checks=checks),selection=items):
+                return report(s,"blocked",selection=items)
+            start_batch(s,items,PREUPLOAD)
             stopped=preupload(s,a,run,checks,origins)
             if stopped is not None:
                 return stopped
@@ -641,10 +897,7 @@ def finish(session_id, *, abort=False, remark="", remarks=None, queue_job=""):
             s["stage"]="publish"
             save(s)
             ok=write_step(publish)
-            if ok:
-                s["stage"]="completed"
-                save(s)
-            return report(s,("completed" if ok else "attention"))
+            return close_batch(s,items) if ok else report(s,"attention")
 
 
 def status(session_id="", *, addresses=None):
@@ -674,6 +927,8 @@ def status(session_id="", *, addresses=None):
 
 def inspect_status(s):
     retry=can_resume(s)
+    scope=batch_items(s)
+    selected={x["id"] for x in scope}
     with documents.project(s["org"],s["pid"]) as a:
         check(s["account"]==a.h["crmId"] and s["user"]==a.h["userId"],"账号不匹配")
         for x in s["items"]:
@@ -681,7 +936,7 @@ def inspect_status(s):
                 r=a.file(x["parent"],x["id"])
                 st=control.live(a,r)
                 x.update(cloud_version=version(r),cloud_state=st["state"],matches_upload=matches(s,x,r))
-                if retry:
+                if retry and x["id"] in selected:
                     retry=(same_lock(s,x,st) and base_identity(s,x).matches(r) and s["epoch"]==a.epoch)
                 if s["epoch"]!=a.epoch:
                     x["message"]="登录会话已变化，仅供核对"
@@ -693,11 +948,12 @@ def inspect_status(s):
                     elif not same_lock(s,x,st):
                         x["message"]="无法确认原蓝锁，请核对客户端，不要提交或解锁"
             except Exception as e:
-                retry=False
+                if x["id"] in selected:
+                    retry=False
                 x.update(cloud_state="无法核实",message=type(e).__name__)
         if retry:
             with ThreadPoolExecutor(1) as checks:
-                for x in s["items"]:
+                for x in scope:
                     try:
                         row=guard(s,x,a,checks=checks)
                         path=local(s,x)

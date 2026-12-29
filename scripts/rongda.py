@@ -34,7 +34,7 @@ def number(value):
     return n
 
 
-INTRO = """荣大智慧云 · rongda-cli 1.5.21
+INTRO = """荣大智慧云 · rongda-cli 1.5.22
 让 Agent 直接接入荣大智慧云，自动下载项目文档、为云端已有文件上传新版本。新版本替换当前版，保留历史记录。明确要求上传时自动检查，通过即提交，遇锁定或版本变化则停止。"""
 
 GUIDE = """登录后可以直接这样说：
@@ -97,7 +97,7 @@ def parser():
     cmds.add_parser("status-many",help="同项目一次查询多份文件的版本和占用人").add_argument("addresses",nargs="+")
     edit=cmds.add_parser("edit",help="云端原稿蓝锁编辑，详见 manual edit",description=workflow(cli=True))
     verbs=edit.add_subparsers(dest="verb",required=True)
-    wait=verbs.add_parser("wait",help="排队等全部空闲；详见 manual queue")
+    wait=verbs.add_parser("wait",help="逐份排队，整组接手，详见 manual queue")
     wait.add_argument("files",nargs="+")
     wait.add_argument("--mode",choices=["notify","reserve","edit"],default="edit",help="只提醒、本人占位、Agent 编辑")
     wait.add_argument("--timeout",type=int,default=10800,help="等待秒数，0 无限")
@@ -115,16 +115,25 @@ def parser():
     verbs.add_parser("cancel",help="取消未接手的排队任务").add_argument("job_id")
     begin=verbs.add_parser("begin",help="锁定并下载同项目文件")
     begin.add_argument("files",nargs="+")
-    commit=verbs.add_parser("commit",help="核对整个会话并回传修改")
+    commit=verbs.add_parser("commit",help="回传会话中指定文件或全部待提交稿件")
+    for command in (begin,wait):
+        command.add_argument("--all-or-nothing",action="store_true",help="整套取齐才开始")
+    begin.add_argument("--queue-occupied",action="store_true",help="用户明确要求时为占用项排队")
+    begin.add_argument("--timeout",type=int,default=10800,help="排队等待秒数，0 无限")
+    begin.add_argument("--hold-seconds",type=int,default=600,help="排队取锁后接手保留秒数")
     for command in (begin,commit):
         doc_cli.receipt_flags(command)
     commit.add_argument("session_id")
     commit.add_argument("--remark",default="",help=f"统一说明建议 8～12 字，最多 {OPERATION_LOG_LIMIT} 字")
     commit.add_argument("--remarks",help="逐项说明 JSON 对象或 @文件，键为文件行 ID")
-    verbs.add_parser("abort",help="保留本地稿并尝试释放本人本次蓝锁").add_argument("session_id")
+    abort=verbs.add_parser("abort",help="保留本地稿并尝试释放本人本次蓝锁")
+    abort.add_argument("session_id")
+    for command in (commit,abort):
+        command.add_argument("--file-ids",nargs="+",type=number,action="extend",
+                             help="仅处理列出的文件行 id，其他文件继续持锁。省略则处理全部待办")
     status_cmd=verbs.add_parser("status",help="按编号或原组地址找回编辑会话")
     status_cmd.add_argument("session_id",nargs="?",default="")
-    status_cmd.add_argument("--addresses",nargs="+",help="同一会话全部原地址，与编号二选一")
+    status_cmd.add_argument("--addresses",nargs="+",help="一组或多组完整会话地址，与编号二选一")
     who=cmds.add_parser("whoami")
     who.add_argument("--migrate-from",choices=["cli","mcp"],help="仅当旧登录冲突且用户明确选定来源后使用")
     who.add_argument("--refresh",action="store_true",help="跳过项目缓存并列出全部项目")
@@ -191,7 +200,7 @@ def run(args):
         import edits
         import edit_queue
         if args.verb=="wait":
-            return edit_queue.start(args.files,args.mode,args.timeout,args.hold_seconds,args.draft_only)
+            return edit_queue.start(args.files,args.mode,args.timeout,args.hold_seconds,args.draft_only,all_or_nothing=args.all_or_nothing)
         if args.verb=="draft":
             return edit_queue.preview(args.job_id)
         if args.verb=="adjust":
@@ -199,15 +208,19 @@ def run(args):
         if args.verb in ("jobs","claim","cancel"):
             return getattr(edit_queue,args.verb)(args.job_id)
         if args.verb=="begin":
-            return edits.begin(args.files)
+            if args.timeout<0 or args.hold_seconds<=0:
+                raise ValueError("等待时间须非负，接手保留时间须为正")
+            return edits.begin(args.files,all_or_nothing=args.all_or_nothing,queue_occupied=args.queue_occupied,
+                               queue_options=dict(timeout=args.timeout,hold_seconds=args.hold_seconds))
         if args.verb=="status":
             return edits.status(args.session_id,addresses=args.addresses)
         if args.verb=="abort":
-            return edits.finish(args.session_id,abort=True)
+            return edits.finish(args.session_id,abort=True,file_ids=args.file_ids)
         raw=args.remarks
         if raw and raw.startswith("@"):
             raw=Path(raw[1:]).read_text(encoding="utf-8-sig")
-        return edits.finish(args.session_id,remark=args.remark,remarks=json.loads(raw) if raw else None)
+        return edits.finish(args.session_id,remark=args.remark,remarks=json.loads(raw) if raw else None,
+                            file_ids=args.file_ids)
     if c=="update":
         import updater
         return updater.update(apply=not args.check)

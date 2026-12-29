@@ -100,6 +100,7 @@ def register(commands):
     scope(batch)
     receipt_flags(batch)
     batch.add_argument("--submit",action="store_true",help="整批检查通过即上传")
+    batch.add_argument("--allow-partial",action="store_true",help="用户允许分批时跳过占用和同名冲突")
     batch.add_argument("manifest",help="JSON 数组或 @本机清单路径，每项 local_file 加 target_folder 或 file_address")
     cmd = commands.add_parser("readonly")
     cmd.add_argument("address")
@@ -190,7 +191,8 @@ def run(a):
         value=a.manifest
         if value.startswith("@"):
             value=Path(value[1:]).read_text(encoding="utf-8-sig")
-        return changes.prepare(org,pid,op,value=json.loads(value),channel="cli",submit=a.submit,reservation=nonce)
+        return changes.prepare(org,pid,op,value=json.loads(value),channel="cli",submit=a.submit,
+                               reservation=nonce,allow_partial=getattr(a,"allow_partial",False))
     check(op in changes.ACTIONS, "未知命令")
     return changes.prepare(
         org,

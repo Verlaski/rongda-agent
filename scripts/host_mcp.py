@@ -17,8 +17,8 @@ import outlines
 from platform_store import state_dir
 from ui_protocol import Surface
 
-URI = "ui://rongda/documents-v24.html"
-PANE_URI = "ui://rongda/panel-v22.html"
+URI = "ui://rongda/documents-v26.html"
+PANE_URI = "ui://rongda/panel-v24.html"
 MIME = "text/html;profile=mcp-app"
 OPEN_PANEL = "open_rongda_panel"
 
@@ -98,13 +98,18 @@ def view_data(result):
 
 
 class RongdaServer(FastMCP):
-    def __init__(self, *args, adapters=(), argument_hints=None, **kwargs):
+    def __init__(self, *args, adapters=(), argument_hints=None, strict_arguments=(), **kwargs):
         super().__init__(*args, **kwargs)
         self.adapters = tuple(adapters)
         self.argument_hints = argument_hints or {}
+        self.strict_arguments = frozenset(strict_arguments)
 
     async def call_tool(self, name, arguments):
         # FastMCP otherwise discards unknown arguments, potentially broadening a query.
+        if name in self.strict_arguments:
+            allowed=self._tool_manager.get_tool(name).parameters["properties"]
+            if set(arguments or {})-allowed.keys():
+                raise ToolError("存在未识别参数，未执行。请核对工具签名，部分处理请使用 file_ids。")
         for field, hint in self.argument_hints.get(name, {}).items():
             if field in (arguments or {}):
                 raise ToolError(hint)

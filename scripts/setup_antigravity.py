@@ -28,7 +28,7 @@ def wake_files(stage, python, adapter):
     else:
         command = shlex.join(args)
     hooks = {"rongda-queue": {"PostToolUse": [{
-        "matcher": "^(call_mcp_tool|mcp_rongda_agent_wait_edit|mcp_rongda_wait_edit|mcp__rongda_agent__wait_edit)$",
+        "matcher": "^(call_mcp_tool|mcp_rongda_agent_wait_edit|mcp_rongda_wait_edit|mcp__rongda_agent__wait_edit|mcp_rongda_agent_begin_edit|mcp_rongda_begin_edit|mcp__rongda_agent__begin_edit)$",
         "hooks": [{"type":"command","command":command}],
     }]}}
     sidecar = {"display_name":"荣大排队接手","description":"仅在新任务到位时向发起排队的对话提醒一次。",

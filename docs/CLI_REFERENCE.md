@@ -51,7 +51,7 @@
 - `download 地址 [--version V2] [--dest 绝对目录]` 保存文件，`readonly 地址 [--version V2]` 生成本机只读副本，不启动 Office。省略版本取当前版。默认下载到系统下载目录下的“荣大智慧云”，不覆盖同名文件。报告实际落盘路径，区分下载版本和查询时的最新版本。
 - `download-folder O P 目录ID [--dest 绝对目录]` 递归保留目录结构和空目录，下载各文件当前版。只有明确要求下载整个项目时才传 `0`。报告文件数、子目录数、大小和失败路径，仅 `complete` 表示全部完成。
 - 比对最近几版可用 `download 地址 --recent 2`（含最新版本），指定多版用 `download 地址 --versions V2 V5`，两者均支持 `--dest 绝对目录`。按实际历史取回，检查返回版本、数量及逐项失败。
-- **多文件默认合批**　先从目录或搜索结果查齐所有目标的带版本地址，按组织和项目分组，跨目录可合并。去重并核对重名与版本冲突后，每组只执行一次 `download-many`，避免每个文件或每一页都调用 `download`。要立即使用文件时等整批完成，后台任务只查原编号。
+- **多文件默认合批**　先从目录或搜索结果查齐所有目标的带版本地址，按组织和项目分组，跨目录可合并。同地址自动去重，版本冲突单列。核对重名与版本冲突后，每组只执行一次 `download-many`，避免每个文件或每一页都调用 `download`。要立即使用文件时等整批完成，后台任务只查原编号。
 - `download-many 地址1 地址2 [--dest 绝对目录] [--background]` 下载同项目多份文件，按序号分目录。后台返回 `job_id`，同一登录期间用 `jobs list`、`jobs show 任务编号 [--page 1]` 查进度，每页 30 项。`jobs pause 任务编号`、`jobs cancel 任务编号` 在批次间生效。`jobs resume 任务编号` 续跑未完成项，`jobs retry 任务编号` 将失败项加入待下载队列，继续处理全部未完成项。
 
 多份成功回执默认精简，`--full` 可取完整回执，异常始终保留。`edit begin`、`edit commit`、`download-many`、`upload-many` 均可加 `--brief`。只压缩成功回执，编辑时仍按 `local_path` 原位修改。下载成功摘要用 `directory` 加 `relative_path` 定位。异常项保留完整信息。
@@ -66,15 +66,16 @@
 
 ## 先排队，边等边改
 
-用户明确要求等待时用 `edit wait 地址1 地址2`，立即向用户说明默认 Agent 编辑、等待 3 小时、取锁后保留 10 分钟。可选 `--timeout 10800`（总秒数，0 不限）、`--hold-seconds 600`、`--mode notify` 只提醒、`--mode reserve` 本人接手、`--draft-only` 只改不传。等待期间可用 `edit adjust 任务编号` 调整以上选项。先查 `manual queue`，用户对照表见 `manual human`。
+同组默认逐份到位，按组编号可接手当前已到位的文件。必须整组一起取稿才加 --all-or-nothing。用户明确要求等待时用 `edit wait 地址1 地址2`，立即向用户说明默认 Agent 编辑、等待 3 小时、取锁后保留 10 分钟。可选 `--timeout 10800`（总秒数，0 不限）、`--hold-seconds 600`、`--mode notify` 只提醒、`--mode reserve` 本人接手、`--draft-only` 只改不传。等待期间可用 `edit adjust 任务编号` 调整以上选项。先查 `manual queue`，用户对照表见 `manual human`。
 
 默认 edit 模式立即执行 `edit draft 任务编号`，只改 draft_path，不覆盖 base_path。后台独立等锁，每 30 分钟复核版本。CLI 无法唤醒模型。用 `edit jobs [任务编号]` 核对，held 时 `edit claim 任务编号`。ready 后将预改变化逐项迁入新 local_path，冲突先问。只改不传保存本地稿后 abort。本人占位须本人准备好才接手。未接手取消用 `edit cancel 任务编号`。
 
 ## 接手云端原稿
 
 - 不熟悉时运行 `manual index` 查离线帮助。按需查询 `manual edit`、`manual batch`、`manual recover`、`manual history`。本节命令沿用上面的脚本入口。
-- 用户明确要改云端原件才用 `edit begin "地址1" "地址2"`。同一项目一次传入所有带版本的文件地址。工具自动记录基准、申请本地编辑蓝锁、复核、下载。只读或另做草稿用下载，已有本地稿回传用普通上传。
+- 用户明确要改云端原件才用 `edit begin "地址1" "地址2"`。同一项目一次传入所有带版本的文件地址。默认跳过明确被占用的原件。需要整套取齐用 --all-or-nothing，用户要求占用项排队用 --queue-occupied。多会话按各自 session_id 交付。工具自动记录基准、申请本地编辑蓝锁、复核、下载。只读或另做草稿用下载，已有本地稿回传用普通上传。
 - 只在整体 ready 后编辑各项 local_path，保留原路径与格式，核对内容并关闭文件。保存 session_id。用户要求回传时用 `edit commit 会话编号 --remark "更新采购说明"`。逐文件说明用 `--remarks @说明.json`，内容如 `{"30":"修订说明","31":"更新附表"}`，键取文件行 id，每项最多 14 字。
+- 分步回传用 `edit commit 会话编号 --file-ids 30 31 32`，仅放弃某份用 `edit abort 会话编号 --file-ids 33`。使用文件行 id。只关闭选定文件，其他稿件原地继续编辑。partial 表示本轮完成，remaining 中的文件仍待处理。正常情况下省略 --file-ids 处理全部未完成项。预传中断后续传仅限原 selected_file_ids。
 - 用户放弃时用 `edit abort 会话编号`，仅尝试释放本次可确认的锁，保留副本。中断后用 `edit status` 找回未完会话、`edit status 会话编号` 查云端。verified 已核验新版，unchanged 为未修改并解锁。
 - 逐份持锁预传，临时断链换连接退避重试，首轮结束后仅补传中断文件。每份每轮默认最多 5 次尝试，可通过 RONGDA_COS_ATTEMPTS_PER_PASS 调整为 1～20 次。仅 stage=preupload_cos 且 safe_to_retry=true 可在原授权内用 `edit commit 会话编号` 继续。保留原稿，自动沿用原日志，跳过已预传文件。已授权的原请求无需重复确认，不要循环调用。登记、解锁或提交结果不明时逐项核对，不整批重试，不改用普通上传。
 - 同账号人工编辑可能共用蓝锁。版本或锁变化时保留本地稿，告知用户核对。预传在锁内完成，解锁与登记版本是两个连续请求，批量操作可能部分成功。
@@ -107,7 +108,7 @@
  {"local_file":"D:/工作/修订.docx","remark":"补充采购数据","file_address":"rongda://10/2/0/30/demo.docx?version=V2"}]
 ```
 
-上传使用修订稿对应的原始版本地址，禁止改用新地址绕过版本冲突。遇到锁定、版本变化、来源或目标不明、同名冲突时停止并说明。整批检查通过后并行上传，目录先建目录再传文件。跨项目分别处理。
+明确允许独立分批时，upload-many 加 --allow-partial 可跳过占用或新增同名项，回执列出 skipped。其余情况默认整批预检。上传使用修订稿对应的原始版本地址，禁止改用新地址绕过版本冲突。遇到锁定、版本变化、来源或目标不明、同名冲突时停止并说明。整批检查通过后并行上传，目录先建目录再传文件。跨项目分别处理。
 
 ### 仅预览与其他文档变更
 

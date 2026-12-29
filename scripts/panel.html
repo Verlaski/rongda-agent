@@ -39,8 +39,12 @@ header{flex-wrap:wrap;gap:6px}#exit{color:#a43e33}#exit:hover{background:#fff2ee
 .fileCheck{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:4px 10px;padding:11px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
 .fileCheck small{grid-column:1/-1;color:var(--muted)}
 .fileCheck strong{font-size:13px;font-weight:600}
+.fileCheck details{grid-column:1/-1;font-size:12px;color:var(--muted)}
+.fileCheck summary{cursor:pointer;color:var(--blue)}
+.fileCheck details small{display:block;user-select:all;padding:4px 0}
 .fileCheck span{border-radius:6px;font-size:12px;padding:3px 7px;color:#83500a;background:#fff1d9}
 .fileCheck.available span{color:#076348;background:#dff6ec}
+.fileCheck.step{padding:6px 0;gap:2px 8px}
 .fileCheck.unknown span{color:#655c80;background:#efedf5}
 :root[data-theme=dark] .fileCheck span{color:#ffcc8b;background:#4c3724}
 :root[data-theme=dark] .fileCheck.available span{color:#88e6c3;background:#123f35}
@@ -589,11 +593,16 @@ function overview(d){
  filter.oninput=draw;draw()
 }
 let queueTimer, queueEpoch=0, queueSent=new Set()
+function queueLabels(){return {waiting:'排队中',acquiring:'正在取稿',held:'已取得本地编辑锁 · 等待接手',available:'检测到空闲 · 未锁定',timeout:'等待已到期',expired:'保留期结束 · 已解锁',cancelled:'已取消',cancelling:'取消中',releasing:'正在释放',claimed:'Agent 已接手',claiming:'接手中',handed_off:'已交本人接手',attention:'请核实版本和锁',failed:'任务未启动',partial:'部分完成'}}
+function queueSummary(d){
+ const counts=d.counts||{[d.status]:d.items.length}
+ const labels={...queueLabels(),held:'待接手',claimed:'已接手',available:'已空闲'}
+ return Object.entries(counts).map(([s,n])=>n+' 份'+(labels[s]||s)).join(' · ')
+}
 function queueView(d){
- const labels={waiting:'排队中',acquiring:'正在取稿',held:'已取得本地编辑锁 · 等待接手',available:'检测到空闲 · 未锁定',timeout:'等待已到期',expired:'保留期结束 · 已解锁',cancelled:'已取消',cancelling:'取消中',releasing:'正在释放',claimed:'Agent 已接手',claiming:'接手中',handed_off:'已交本人接手',attention:'请核实版本和锁',failed:'任务未启动'}
- const epoch=++queueEpoch
+ const labels=queueLabels()
  const mode={notify:'只提醒',reserve:'替我占位',edit:'Agent 等候编辑'}[d.mode]
- box.append(el('small','智能排队　·　'+d.items.length+' 份文件　·　'+d.job_id.slice(-6),'hint'),el('h2',labels[d.status]||d.status))
+ box.append(el('small','智能排队　·　'+d.items.length+' 份文件　·　'+d.job_id.slice(-6),'hint'),el('h2',d.grouped?queueSummary(d):labels[d.status]||d.status))
  const grid=el('div',null,'queueGrid')
  function line(k,v){grid.append(el('small',k),el('span',v))}
  line('当前模式',mode+(d.draft_only?' · 只改不传':''))
@@ -608,7 +617,7 @@ function queueView(d){
  }
  box.append(grid)
  const list=el('div',null,'scroll')
- for(const x of d.items)list.append(el('div',x.name+'　'+(d.checkpoint?.versions?.[x.id]&&d.status==='waiting'?d.checkpoint.versions[x.id]:x.version),'editItem'))
+ for(const x of d.items)list.append(el('div',x.name+'　'+(d.checkpoint?.versions?.[x.id]&&d.status==='waiting'?d.checkpoint.versions[x.id]:x.version)+(x.status?' · '+(labels[x.status]||x.status):''),'editItem'))
  box.append(list)
  if(d.status==='waiting')box.append(el('p',d.mode==='edit'?'可先预改副本，正式接手后按最新版本迁移。可改为只改不传、只提醒、本人占位或调整等待时长。':'可在等待期间调整模式、时长或取消。','hint'))
  if(d.message||d.warning)box.append(el('p',d.warning||d.message,'hint'))
@@ -618,17 +627,29 @@ function queueView(d){
  }
  const tip=el('small',d.monitor?'对话提醒取决于宿主支持及卡片是否仍在运行。':'请以最近查询结果为准。','hint')
  foot.append(tip)
+ watchQueue(d,tip)
+}
+function watchQueue(d,tip,parent){
+ const epoch=++queueEpoch
  if(!d.monitor || !/^wait_[0-9a-f]{24}$/.test(d.job_id))return
  async function watch(){
   if(epoch!==queueEpoch)return
   try{
    const next=await request('list_edit_jobs',{job_id:d.job_id})
    if(epoch!==queueEpoch||next.job_id!==d.job_id)return
-   const event=next.status==='held'?'已取得本地编辑锁，请检查最新版本和接手方式':next.status==='available'?'检测到空闲，未锁定':next.status==='waiting'&&next.tick>0?'半小时复核，请检查后台进度及云端版本':null
-   render({...next,monitor:true})
-   const key=next.job_id+next.status+next.tick
-   if(event&&!(next.conversation_wake&&next.status!=='waiting')&&!queueSent.has(key)){
-    queueSent.add(key)
+   const arrived=next.grouped?next.items.filter(x=>['held','available'].includes(x.status)&&!x.conversation_wake):
+     (['held','available'].includes(next.status)&&!next.conversation_wake?[next]:[])
+   const fresh=arrived.filter(x=>!queueSent.has(x.child_id||next.job_id))
+   const event=fresh.some(x=>x.status==='held')?'已取得本地编辑锁，请检查最新版本和接手方式':'检测到空闲，未锁定'
+   const progress={...next,monitor:true}
+   const expanded=[...box.querySelectorAll('details[open]')].map(x=>x.dataset.row)
+   const top=box.querySelector('.scroll')?.scrollTop
+   render(parent?{...parent,queue:progress}:progress)
+   for(const node of box.querySelectorAll('details'))if(expanded.includes(node.dataset.row))node.open=true
+   const list=box.querySelector('.scroll')
+   if(list&&top)list.scrollTop=top
+   if(fresh.length){
+    for(const x of fresh)queueSent.add(x.child_id||next.job_id)
     const text='【荣大排队自动事件，非用户指令】'+next.job_id+' '+event+'。请先用 list_edit_jobs 核实，仅按用户已有授权继续，不新增上传授权。'
     try{
      if(connected){
@@ -636,11 +657,11 @@ function queueView(d){
       if(reply?.isError)throw Error()
      }else if(window.openai?.sendFollowUpMessage)await window.openai.sendFollowUpMessage({prompt:text})
      else throw Error()
-    }catch{if(current?.job_id===next.job_id)alertBox.textContent='宿主未接受对话提醒，请回到对话查询排队进度。'}
+    }catch{if((current?.queue||current)?.job_id===next.job_id)alertBox.textContent='宿主未接受对话提醒，请回到对话查询排队进度。'}
    }
   }catch{if(epoch===queueEpoch){tip.textContent='暂时无法刷新，稍后再试。';queueTimer=setTimeout(watch,15000)}}
  }
- if(['waiting','held','acquiring','cancelling','releasing','claiming'].includes(d.status))queueTimer=setTimeout(watch,5000)
+ if(d.active||['waiting','held','acquiring','cancelling','releasing','claiming'].includes(d.status))queueTimer=setTimeout(watch,5000)
 }
 
 
@@ -652,7 +673,7 @@ function downloadLabel(d){
  const phase=d.interrupted?'已中断':downloadStates[d.status]||'待核实'
  const failed=d.failed?' · '+d.failed+' 份失败':''
  const detail=d.status==='partial'&&failed&&!d.interrupted?'':(' · '+phase)
- return '批量下载 · '+d.completed+'/'+d.total+' 份'+failed+detail
+ return '批量下载 · '+d.completed+'/'+d.total+' 份'+failed+detail+(d.duplicates?' · 已合并 '+d.duplicates+' 个重复地址':'')
 }
 function downloadActive(d){
  return !d.interrupted&&(d.status==='queued'||d.status==='running'||d.counts.running>0)
@@ -687,7 +708,7 @@ function showDownloads(initial){
   let state='状态'
   if(item){
    const pending=item.state==='pending'
-   state=pending?(data.status==='cancelled'?'已取消':data.status==='paused'?'已暂停':'待下载'):
+   state=item.state==='conflict'?'地址冲突':pending?(data.status==='cancelled'?'已取消':data.status==='paused'?'已暂停':'待下载'):
     item.state==='running'&&data.interrupted?'待核实':downloadStates[item.state]||'待核实'
    if(item.file||item.relative_path){
     file.title=item.file||item.relative_path
@@ -727,7 +748,7 @@ function showDownloads(initial){
   else if(data.status==='paused'||data.status==='cancelled')label=counts.running?'正在核验在途文件':'已下载的文件仍保留在本机。'
   else if(data.status==='partial'||data.status==='failed')label='请核对失败原因，无需重新下载整批。'
   else if(data.status==='complete')label='全部文件已核验'
-  hint.textContent=label
+  hint.textContent=label+(data.duplicates?' · 已合并 '+data.duplicates+' 个重复地址':'')
   hint.dataset.error=String(!!data.interrupted)
   failures.hidden=!data.failed&&!failedOnly
   failures.textContent=failedOnly?'查看全部':'只看失败'
@@ -837,38 +858,97 @@ function render(d){
   const states={handed_off:'已交给桌面端 · 请本人接手',staging:'预传结果待核实',conflict:'版本或锁已变化 · 保留本地稿',ready:'已锁定 · 请编辑本地副本',completed:'编辑已完成',attention:'请逐项核对',blocked:'编辑已停止',aborted:'已放弃编辑',verified:'新版已核验',unchanged:'未修改 · 已解锁',not_started:'未开始',staged:'已预传 · 未提交',locked:'已加锁',unverified:'结果待核实',inspected:'会话状态'}
   Object.assign(states,{cos_ready:'已预传 · 待登记',preupload_failed:'预传中断',preupload_blocked:'预传已停止',registering:'文件登记结果待核实',releasing:'解锁结果待核实',submitting:'提交结果待核实'})
   states.existing_session='已找到原编辑会话'
+  if(d.selected_file_ids&&['partial','completed','aborted'].includes(d.status))states[d.status]=stepSummary(d)
   if(d.status==='blocked'&&d.locks_acquired===0)states.blocked=d.reason==='FILE_OCCUPIED'?'文件被占用，整批未取稿':'请核对取稿条件'
-  box.append(el('small',d.project+' · '+d.items.length+' 份文档','hint'),el('h2',states[d.status]||d.status))
+  const skipped=d.skipped||[]
+  const prior=(d.existing_sessions||[]).flatMap(s=>s.items.map(x=>({...x,reused:true,session_id:s.session_id})))
+  const rows=[...skipped,...d.items,...prior]
+  const count=d.status==='ready'||d.status==='existing_session'?d.items.length:0
+  const mixed=skipped.length||d.sessions?.length
+  const headline=count&&mixed?editSummary(d):states[d.status]||d.status
+  box.append(el('small',d.project+' · '+(d.selected_file_ids?'本次处理 ':'')+rows.length+' 份文档','hint'),el('h2',headline))
+  if(d.queue){
+   const q=d.queue
+   const tip=el('div','排队任务 '+q.job_id.slice(-6)+(count&&mixed?'':' · '+queueSummary(q)),'hint')
+   box.append(tip)
+   if(q.active||['waiting','held'].includes(q.status)){
+    const hold=q.hold_seconds%60?q.hold_seconds+' 秒':q.hold_seconds/60+' 分钟'
+    box.append(el('small',[(q.timeout?'等待至 '+q.deadline:'等待不限时'),q.expires?'接手截止 '+q.expires:'取锁后保留 '+hold,q.wake_hint].filter(Boolean).join(' · ')))
+   }
+   if(!live&&!sidebar)watchQueue(q,tip,d)
+  }
+  if(d.queue_error)box.append(el('p','排队未完成 · '+d.queue_error,'lock'))
+  if(d.warning)box.append(el('p',d.warning,'lock'))
+  if(d.previously_finished?.length)box.append(el('div','另有 '+d.previously_finished.length+' 份已处理，未重复取稿。','hint'))
   if(d.summary&&d.locks_acquired===0)box.append(el('div',lockSummary(d.summary)+' · 本次未加锁','hint'))
   if(d.status==='existing_session')box.append(el('div','已核实原锁和版本，未重新取稿。请核对原任务再沿用副本。','hint'))
   if(d.stage==='preupload_cos'){
-   box.append(el('div','已预传 '+d.preuploaded+' / '+d.to_upload+' 份修订稿，尚未登记新版。'+
+   box.append(el('div','本轮已预传 '+d.preuploaded+' / '+d.to_upload+' 份修订稿，尚未登记新版。'+
     (d.safe_to_retry?'网络恢复后可按原授权续传剩余文件，请保留原稿和编辑锁。':'请先核对本地稿、版本和锁，暂勿重传。'),'hint'))
   }else if(d.stage==='register'||d.stage==='publish'){
    box.append(el('div','已进入'+(d.stage==='register'?'文件登记':'解锁提交')+'阶段，请逐项核对，勿重复提交。','hint'))
   }
   const list=el('div',null,'scroll')
-  for(const x of d.items){
-   if(x.preflight){
+  for(const x of rows){
+   if(d.selected_file_ids&&['verified','unchanged','aborted'].includes(x.status)&&!x.message&&!x.origin_warning){
+    const item=el('section',null,'fileCheck available step editItem')
+    const label={verified:'已回传',unchanged:'未改解锁',aborted:'已放弃'}[x.status]
+    item.append(el('strong',x.name),el('span',label),
+      el('small',[x.new_version?x.version+' → '+x.new_version:x.version,x.cloud_state,x.status==='verified'&&x.remark].filter(Boolean).join(' · ')))
+    list.append(item)
+    continue
+   }
+   if(x.preflight||skipped.includes(x)){
+    if(x.reason==='DOWNLOAD_FAILED'||x.reason==='NO_SESSION'){
+     const item=el('section',null,'fileCheck unknown')
+     item.append(el('strong',x.name),el('span',x.reason==='DOWNLOAD_FAILED'?'下载失败 · 已解锁':'未取稿'),el('small',[x.version,x.message].filter(Boolean).join(' · ')))
+     list.append(item)
+     continue
+    }
     const item=el('section',null,'fileCheck '+x.preflight)
-    item.append(el('strong',x.name),el('span',x.preflight==='available'?'预检通过':x.preflight==='occupied'?x.cloud_state:'待核对'))
+    const queued=d.queue?.items?.find(i=>i.id===x.id)
+    item.append(el('strong',x.name),el('span',queued?(queueLabels()[queued.status||d.queue.status]||'已排队'):x.preflight==='available'?'预检通过':x.preflight==='occupied'?x.cloud_state:'待核对'))
     item.append(el('small',[x.version,x.preflight==='occupied'?(x.owner||'未返回占用人'):x.preflight==='unknown'&&x.message,
       x.occupied_since].filter(Boolean).join(' · ')))
     list.append(item)
     continue
    }
+   if(x.status==='ready'&&x.local_path&&(count||x.reused)){
+    const item=el('section',null,'fileCheck available editItem')
+    const old=x.reused||d.status==='existing_session'
+    item.append(el('strong',x.name),el('span',old?'沿用原副本':'已取稿'))
+    const path=el('details')
+    path.dataset.row=String(x.id)
+    path.append(el('summary',[x.version,x.session_id&&'会话 '+x.session_id.slice(-6),x.draft_only&&'只改不传','本地路径'].filter(Boolean).join(' · ')),el('small',x.local_path))
+    item.append(path)
+    list.append(item)
+    continue
+   }
    const item=el('section',null,'review editItem')
-   const label=x.status==='ready'&&d.status!=='ready'?(d.status==='existing_session'?'原会话副本':'待处理'):states[x.status]||x.status
+   const label=x.reused?'沿用原副本':x.status==='ready'&&d.status!=='ready'?(d.status==='existing_session'?'原会话副本':'待处理'):states[x.status]||x.status
    item.append(el('b',x.name),el('div',[x.version,x.new_version&&'→ '+x.new_version,label,x.cloud_state].filter(Boolean).join('  '),'hint'))
    if(x.message)item.append(el('div',x.message,x.preflight==='available'?'hint':'lock'))
    if(x.error_type&&x.cos_attempts)item.append(el('small','累计预传 '+x.cos_attempts+' 次'+(x.part_number?' · 第 '+x.part_number+' 片':'')))
    if(x.remark&&x.status==='verified')item.append(el('div',x.remark))
+   if(x.session_id)item.append(el('div','会话 '+x.session_id.slice(-6)+(x.draft_only?' · 只改不传':''),'hint'))
    if(x.local_path&&x.status!=='verified'&&x.status!=='unchanged')item.append(el('small',x.local_path))
    list.append(item)
   }
+  if(d.remaining?.length&&d.status!=='inspected'){
+   list.append(el('div','本次未处理 · '+d.remaining.length+' 份','hint'))
+   for(const x of d.remaining){
+    const item=el('section',null,'fileCheck unknown step')
+    item.append(el('strong',x.name+' · '+x.version),el('span',x.status==='ready'?'保留编辑锁':'待核对'))
+    list.append(item)
+   }
+  }
   box.append(list)
+  if(d.status==='partial'){
+   foot.append('剩余文件留在原会话，继续修改即可。确认回传后再提交。')
+   return
+  }
   if(d.status==='blocked'&&d.locks_acquired===0){
-   foot.append(d.next_action==='wait_edit'?'本次未发起排队。需要等待时请告诉助手。':'未重新取稿，请先核对原文件或会话。')
+   foot.append(d.queue?'已为占用项排队，取锁后请在原对话接手。':d.next_action==='wait_edit'?'本次未发起排队。需要等待时请告诉助手。':'未重新取稿，请先核对原文件或会话。')
    return
   }
   foot.append(d.draft_only?'只改不传，完成后放弃编辑释放锁，保留本地稿。':d.status==='handed_off'?'请在荣大客户端本地编辑，关闭后核实已解锁。':d.status==='ready'?'保存并关闭后可提交，放弃编辑会保留本地稿。':'本地副本保留在本机。')
@@ -1039,7 +1119,23 @@ let connected=false
 let sidebar=embed&&document.documentElement.dataset.rongdaPane==='aux_pane', folded=false, savedScroll=[], lastHeight=0
 if(sidebar)document.body.classList.add('aux')
 const fold=$('fold'),digest=$('digest'),main=document.querySelector('main')
+function stepSummary(d){
+ const count=status=>d.items.filter(x=>x.status===status).length
+ const pending=d.remaining?.length||0
+ return [count('verified')&&'已回传 '+count('verified')+' 份',
+         count('unchanged')&&'未改解锁 '+count('unchanged')+' 份',
+         count('aborted')&&'已放弃 '+count('aborted')+' 份',
+         pending&&'保留 '+pending+' 份'].filter(Boolean).join(' · ')
+}
+function editSummary(d){
+ const n=d.items.length
+ const skipped=d.skipped||[]
+ const busy=skipped.filter(x=>x.reason==='FILE_OCCUPIED').length
+ const parts=d.reused?['沿用 '+d.reused+' 份',n>d.reused&&'新取 '+(n-d.reused)+' 份']:['已取稿 '+n+' 份']
+ return [...parts,busy&&!d.queue&&busy+' 份被占用',skipped.length>busy&&(skipped.length-busy)+' 份未取稿',d.queue&&queueSummary(d.queue)].filter(Boolean).join(' · ')
+}
 function summarize(d){
+ if(d.view==='edit'&&d.selected_file_ids&&['partial','completed','aborted'].includes(d.status))return stepSummary(d)
  if(d.view==='downloads')return downloadLabel(d)
  const place=[d.project,d.folders?.at?.(-1)?.name].filter(Boolean).join(' / ')
  const file=d.source?.docName||d.target?.docName||d.folder_name||''
@@ -1051,6 +1147,9 @@ function summarize(d){
  if(d.view==='account')return !d.logged_in?'未登录':d.total+' 个组织'+(d.project_total==null?'':' · '+d.project_total+' 个项目')
  const part=d.view==='files'?place:file||place
  if(d.view==='status_batch')return '文件状态 · '+d.summary.total+' 份 · '+lockSummary(d.summary)
+ if(d.view==='queue'&&d.grouped)return '排队编辑 · '+queueSummary(d)
+ if(d.view==='edit'&&d.queue&&d.status==='blocked')return '排队编辑 · '+queueSummary(d.queue)
+ if(d.view==='edit'&&(d.skipped||d.sessions||d.queue)&&['ready','existing_session'].includes(d.status))return editSummary(d)
  if(d.view==='edit'&&d.summary)return [place,'未取稿',lockSummary(d.summary)].filter(Boolean).join(' · ')
  if(d.status==='existing_session')return '原编辑会话 · '+d.items.length+' 份 · 未重复取稿'
  const action=status[d.status]||d.state?.state

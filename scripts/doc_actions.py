@@ -530,7 +530,23 @@ def build(api, args):
     return inspect_change(api, args, plan, root)
 
 
-def prepare(org, pid, action, entry_id=0, target_folder=0, value="", channel=CHANNEL, remark="", *, submit=False, reservation=None):
+def independent_plan(plan,args):
+    """Freeze the allowed subset before approval. Never promote a skipped file on recheck."""
+    entries=plan["entries"]
+    skipped=[dict(row,index=i) for i,row in enumerate(entries,1) if not row["can_upload"]]
+    if len(skipped)==len(entries) or any(x["reason"] not in ("LOCKED","NAME_CONFLICT") for x in skipped):
+        return []
+    allowed=[(row,spec) for row,spec in zip(entries,args["value"],strict=True) if row["can_upload"]]
+    args["value"]=[spec for _,spec in allowed]
+    for key in ("status","can_upload","blocked_count"):
+        plan.pop(key,None)
+    plan.update(entries=[row for row,_ in allowed],total=len(allowed),
+                bytes=sum(row["size"] for row,_ in allowed))
+    return skipped
+
+
+def prepare(org, pid, action, entry_id=0, target_folder=0, value="", channel=CHANNEL, remark="", *,
+            submit=False, reservation=None, allow_partial=False):
     nonce = reservation or reserve(channel)
     check(not submit or action in ("upload","upload-many"),"只有上传可直接提交")
     if action=="upload":
@@ -543,6 +559,9 @@ def prepare(org, pid, action, entry_id=0, target_folder=0, value="", channel=CHA
     )
     with project(org, pid) as api:
         plan = build(api, args)
+        skipped=[]
+        if allow_partial is True and action=="upload-many" and plan.get("status")=="blocked":
+            skipped=independent_plan(plan,args)
         if plan.get("status")=="blocked":
             for entry in plan["entries"]:
                 entry.pop("digest",None)
@@ -555,6 +574,7 @@ def prepare(org, pid, action, entry_id=0, target_folder=0, value="", channel=CHA
             actor=api.h["crmId"],
             epoch=api.epoch,
             args=args,
+            skipped=skipped,
             digest=stamp(plan),
             issued=time.time(),
         )
@@ -568,11 +588,14 @@ def prepare(org, pid, action, entry_id=0, target_folder=0, value="", channel=CHA
         e.pop("base_ref", None)
     if "history" in plan:
         plan["history"].pop("docRfs", None)
+    if skipped:
+        plan.update(skipped=skipped,requested=len(skipped)+plan["total"])
     return dict(
         plan,
         request_id=nonce,
         status="preview",
-        question="确认执行以上操作吗？请在对话中另行回复。",
+        question=(f"仅上传通过预检的 {plan['total']} 份，跳过 {len(skipped)} 份，确认吗？" if skipped
+                  else "确认执行以上操作吗？请在对话中另行回复。"),
     )
 
 
@@ -607,6 +630,19 @@ def decide(request_id, decision, user_reply, channel=CHANNEL):
 
 
 def _execute(record):
+    result=_execute_selected(record)
+    skipped=record.get("skipped")
+    if not skipped:
+        return result
+    count=len(record["args"]["value"])
+    if result.get("status")=="verified":
+        result.update(status="partial",message=f"已上传并核验 {count} 份，另有 {len(skipped)} 份预检未通过，未提交。")
+    else:
+        result["message"]=result.get("message","请逐项核实。")+f" 另有 {len(skipped)} 份未纳入本次提交。"
+    return dict(result,skipped=skipped,requested=count+len(skipped))
+
+
+def _execute_selected(record):
     args = record["args"]
     with project(record["org"], record["pid"]) as api:
         check(
