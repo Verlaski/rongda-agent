@@ -34,7 +34,7 @@ def number(value):
     return n
 
 
-INTRO = """荣大智慧云 · rongda-cli 1.5.22
+INTRO = """荣大智慧云 · rongda-cli 1.5.23
 让 Agent 直接接入荣大智慧云，自动下载项目文档、为云端已有文件上传新版本。新版本替换当前版，保留历史记录。明确要求上传时自动检查，通过即提交，遇锁定或版本变化则停止。"""
 
 GUIDE = """登录后可以直接这样说：
@@ -128,6 +128,7 @@ def parser():
     commit.add_argument("--remarks",help="逐项说明 JSON 对象或 @文件，键为文件行 ID")
     abort=verbs.add_parser("abort",help="保留本地稿并尝试释放本人本次蓝锁")
     abort.add_argument("session_id")
+    abort.add_argument("--external-only",action="store_true",help="已在外部处理整个会话，仅核实后结束本地记录，不解锁、不上传")
     for command in (commit,abort):
         command.add_argument("--file-ids",nargs="+",type=number,action="extend",
                              help="仅处理列出的文件行 id，其他文件继续持锁。省略则处理全部待办")
@@ -215,7 +216,7 @@ def run(args):
         if args.verb=="status":
             return edits.status(args.session_id,addresses=args.addresses)
         if args.verb=="abort":
-            return edits.finish(args.session_id,abort=True,file_ids=args.file_ids)
+            return edits.finish(args.session_id,abort=True,file_ids=args.file_ids,external_only=args.external_only)
         raw=args.remarks
         if raw and raw.startswith("@"):
             raw=Path(raw[1:]).read_text(encoding="utf-8-sig")

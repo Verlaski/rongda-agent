@@ -27,6 +27,9 @@ SAVE = threading.Lock()
 WORKERS = 4
 PREUPLOAD = "preupload_cos"
 PREUPLOAD_STATES = {"ready", "staging", "cos_ready", "preupload_failed"}
+CHECKPOINTS = {"register_check", "register", "publish_check"}  # includes v1.5.22 journals
+UNCERTAIN = {"acquiring","registering","releasing","submitting","unverified"}
+EXTERNAL_STATES = {"ready","locked","staged","cos_ready","preupload_failed","conflict"}
 
 
 def root():
@@ -53,8 +56,10 @@ def exclusive(path):
         yield
 
 
-def save(s, item=None, **changes):
+def save(s, item=None, *, phase=None, **changes):
     with SAVE:
+        if phase:
+            s["stage"]=phase
         if item is not None:
             item.update(changes)
         folder = root() / s["session_id"]
@@ -91,7 +96,9 @@ def batch_items(s):
 def report(s, status, *, retry=False, selection=None, action_name=None):
     keys = ("id","parent","name","version","status","local_path","new_version","remark","crc64","message",
             "cloud_version","cloud_state","matches_upload","lock_time","origin_warning","cos_attempts",
-            "preflight","reason","owner","lock_type","occupied_since","download_attempts")
+            "preflight","reason","owner","lock_type","occupied_since","download_attempts",
+            "resolution","closed_at","cloud_lock_time","same_lock","base_unchanged","external_close_allowed",
+            "write_step","api_error")
     scope=batch_items(s) if selection is None else selection
     progress = {}
     rows=scope
@@ -109,19 +116,24 @@ def report(s, status, *, retry=False, selection=None, action_name=None):
             progress["selected_file_ids"]=[x["id"] for x in scope]
             progress["remaining"]=[rdapi.pick(x,"id","name","version","status","local_path")
                                    for x in pending if x["id"] not in selected]
-            progress["operation"]=action_name or ("abort" if s.get("stage")=="abort" else "commit")
+            progress["operation"]=action_name or ("abort" if s.get("stage") in ("abort","abort_check") else "commit")
     if s.get("stage"):
         progress.update(stage=s["stage"], safe_to_retry=retry)
         if s["stage"] == PREUPLOAD:
             # Only temporary COS objects can exist here. No /doc/insert or version writes.
             progress.update(cloud_mutated=False, preuploaded=sum(x["status"]=="cos_ready" for x in scope),
                             to_upload=sum(x.get("changed",False) for x in scope))
+        elif s["stage"] in CHECKPOINTS:
+            progress.update(registered=sum(bool(x.get("target")) for x in scope),
+                            to_upload=sum(x.get("changed",False) for x in scope),
+                            publication_started=False)
     # A hint never authorizes a write or a handoff.
-    action = {"completed":"done","aborted":"done","ready":"edit_local","partial":"edit_local","handed_off":"manual",
+    action = {"completed":"done","aborted":"done","external_closed":"done","ready":"edit_local","partial":"edit_local","handed_off":"manual",
               "attention":"edit_status","blocked":"review","inspected":"review"}.get(status,"review")
     review=status in ("attention","inspected") and (
-        s.get("stage") in ("register","publish") or
-        any(x["status"] in ("registering","releasing","submitting","unverified") for x in s["items"]))
+        s.get("stage")=="publish" or
+        (s.get("stage") in CHECKPOINTS and not retry and (status=="inspected" or not can_resume(s))) or
+        any(x["status"] in UNCERTAIN for x in s["items"]))
     if retry:
         action="commit_edit"
         progress["retry_scope"]="same_session_existing_authorization"
@@ -131,6 +143,12 @@ def report(s, status, *, retry=False, selection=None, action_name=None):
     items=[]
     for x in rows:
         item=rdapi.pick(x,*keys)
+        if not item.get("api_error"):
+            item.pop("api_error",None)
+        else:
+            details=x["api_error"]
+            progress.setdefault("errors",[]).append(dict(id=x["id"],**rdapi.pick(
+                details,"endpoint","attempts","error_type","error_detail","request_id")))
         if x.get("cos_error") and x["status"] in ("preupload_failed","preupload_blocked"):
             item.update(x["cos_error"])
             progress.setdefault("errors",[]).append(dict(id=x["id"],**x["cos_error"]))
@@ -248,9 +266,9 @@ def parallel(s, items, fn, *, api, workers):
                     phase="not_started"
                 elif phase in ("acquiring","releasing","submitting"):
                     phase = "unverified"
-                elif "VERSION_CONFLICT" in msg or "LOCK_CHANGED" in msg or "文件身份" in msg:
+                elif phase!="registering" and ("VERSION_CONFLICT" in msg or "LOCK_CHANGED" in msg or "文件身份" in msg):
                     phase = "conflict"
-                save(s,x,status=phase,message=msg)
+                save(s,x,status=phase,message=msg,api_error=getattr(exc,"api_error",None))
             return False
     # Drain every worker before deciding whether to roll back or advance.
     return all(list(workers.map(worker,items)))
@@ -366,12 +384,12 @@ def acquire(s,x,a):
 
 def release(s,x,a,final):
     guard(s,x,a,False)
-    save(s,x,status="releasing")
+    save(s,x,status="releasing",write_step="unlocking",phase="publish" if final=="unchanged" else None)
     actor(s,a)
     check(a.post(BASE+"setDocUnLock",dict(docId=x["doc"],logType=6),**headers(s)) is not False, "解锁未成功")
     _,st=evidence(s,x,a,locked=False)
     check(st["state"]=="未锁定","解锁后出现新的占用，请核查")
-    save(s,x,status=final,cloud_state=st["state"])
+    save(s,x,status=final,cloud_state=st["state"],write_step="released",message="",api_error=None)
 
 
 def cancel(s,x,a):
@@ -444,12 +462,65 @@ def _combine(requested, reports, fresh=None):
     return base
 
 
+def overlap_rows(found,requested):
+    """A request may reuse a whole active group, never borrow a subset of its drafts."""
+    wanted={_signature(x) for x in requested}
+    groups=[]
+    owners={}
+    blocked=set()
+    for old in found:
+        active=[x for x in old["items"] if x["status"] not in DONE]
+        keys={(x["parent"],x["id"]) for x in active}
+        groups.append(keys)
+        if not all(_signature(x) in wanted for x in active):
+            blocked.update(keys)
+        for x in active:
+            key=x["parent"],x["id"]
+            if key in owners:
+                blocked.add(key)
+            owners.setdefault(key,[]).append((old["session_id"],x["version"]))
+    # A shared file also invalidates reuse of the rest of its group.
+    for group in groups:
+        if group & blocked:
+            blocked.update(group)
+    remaining,skipped=[],[]
+    for x in requested:
+        key=x["parent"],x["id"]
+        if key not in blocked:
+            remaining.append(x)
+            continue
+        refs=owners[key]
+        versions="、".join(sorted({v for _,v in refs}))
+        skipped.append(dict(x,status="not_started",reason="SESSION_OVERLAP",
+                            blocking_session_ids=[sid for sid,_ in refs],previous_version=versions,
+                            message=f"旧会话 {versions} 尚未结束，本次未取稿。请按会话编号核对。"))
+    return remaining,skipped
+
+
 def find_session(api,org,pid,requested,*,start=None,strict=False):
     """Reuse whole, independently verified sessions only. A subset cannot authorize a larger commit."""
     found=list(_matches(api,org,pid,requested))
     if not found:
         return start(requested) if start else None
     documents.verify(api)
+    if start:
+        remaining,skipped=overlap_rows(found,requested)
+        if skipped:
+            ids=list(dict.fromkeys(sid for item in skipped for sid in item["blocking_session_ids"]))
+            if not remaining or strict:
+                return dict(view="edit",logged_in=True,project=found[0]["project"],status="blocked",
+                            reason="SESSION_OVERLAP",session_ids=ids,locks_acquired=0,
+                            next_action="edit_status",requires_user_approval=False,
+                            items=skipped+[dict(x,status="not_started",reason="STRICT_BATCH",
+                                                message="要求整组取齐，本次未加锁") for x in remaining])
+            # begin.lock still covers the second lookup. No locks or write rights
+            # to the skipped groups are acquired or returned to the new session.
+            result=find_session(api,org,pid,remaining,start=start)
+            result["skipped"]=[*skipped,*result.get("skipped",[])]
+            result["blocking_session_ids"]=ids
+            if result["status"]=="ready":
+                result.setdefault("locks_acquired",len(result["items"])-result.get("reused",0))
+            return result
     wanted={_signature(x) for x in requested}
     covered=set()
     finished={}
@@ -645,14 +716,43 @@ def inspect_draft(s,x,a,*,checks,lookup,origins=None):
     path=local(s,x)
     with path.open("rb") as f:
         digest=hashlib.file_digest(f,"sha256").hexdigest()
-    if s.get("stage")==PREUPLOAD:
+    if s.get("stage") in CHECKPOINTS | {PREUPLOAD}:
         check(digest==x["digest"],"本地稿与首次预传时不一致，停止续传，请核对原稿")
     if origins is not None and digest!=x["original"]:
         origins[x["id"]]=upload_core.guard_upload(a,row,path)
-    save(s,x,digest=digest,changed=digest!=x["original"],message="")
+    save(s,x,digest=digest,changed=digest!=x["original"],message="",api_error=None)
+
+
+def registration_fields(s,x,xb_type):
+    return dict(docName=x["name"],docSize=x["size"],projId=s["pid"],updateBy=int(s["user"]),
+                docPath=x["cos_key"],xbType=xb_type or 0,docDescript=x["remark"])
+
+
+def known_registration(s,x):
+    """Never infer a missing write receipt from a still-unchanged cloud version."""
+    if not x.get("digest") or not x.get("original") or x["status"] in UNCERTAIN:
+        return False
+    if x.get("write_step") not in (None,"registered") or (x.get("write_step") and x["status"]!="staged"):
+        return False
+    changed=x["digest"]!=x["original"]
+    if x.get("changed") is not changed:
+        return False
+    if not changed:
+        return x["status"]=="ready" and "target" not in x and "payload" not in x
+    if not all(x.get(k) for k in ("cos_key","md5","size")) or x.get("crc64")!="verified" or "remark" not in x:
+        return False
+    if x["status"]=="cos_ready":
+        return s["stage"]!="publish_check" and "target" not in x and "payload" not in x
+    p=x.get("payload")
+    if x["status"]!="staged" or not isinstance(p,dict) or not x.get("target"):
+        return False
+    return str(x["target"])!=str(x["rfs"]) and p==dict(
+        **registration_fields(s,x,p.get("xbType")),id=x["id"],docId=x["doc"],docRfs=x["target"])
 
 
 def can_resume(s):
+    if s.get("stage") in CHECKPOINTS:
+        return all(known_registration(s,x) for x in batch_items(s))
     # Legacy "staging" also covered /doc/insert. Never infer replay safety from it.
     return s.get("stage")==PREUPLOAD and all(
         x["status"] in PREUPLOAD_STATES and "digest" in x and "target" not in x
@@ -746,18 +846,17 @@ def preupload(s,a,run,checks,origins):
 
 
 def register(s,x,a,*,origins,checks):
-    if not x["changed"]:
+    if not x["changed"] or x["status"]=="staged":
         return
     check(x["status"]=="cos_ready","缺少预传结果")
     r,_=evidence(s,x,a)
     uid=int(s["user"])
-    common=dict(docName=x["name"],docSize=x["size"],projId=s["pid"],updateBy=uid,docPath=x["cos_key"],
-                xbType=r.get("xbType") or 0,docDescript=x["remark"])
-    save(s,x,status="registering")
+    common=registration_fields(s,x,r.get("xbType"))
+    save(s,x,status="registering",write_step="registering")
     info=a.post("/doc/insert",dict(**common,parentId=x["parent"],docSource=0,createBy=uid,
                                   validateName=False,docHashcode=x["md5"]))
     check(info.get("rfsId"),"未取得文件存储编号")
-    save(s,x,status="staged",target=info["rfsId"],
+    save(s,x,status="staged",write_step="registered",target=info["rfsId"],
          payload=dict(**common,id=x["id"],docId=x["doc"],docRfs=info["rfsId"]))
 
 
@@ -766,6 +865,8 @@ def last_check(s,x,a,*,origins,checks,lookup=None):
     with path.open("rb") as f:
         check(hashlib.file_digest(f,"sha256").hexdigest()==x["digest"],"暂存后本地内容已变")
     row=guard(s,x,a,checks=checks,lookup=lookup)
+    if x["status"]=="staged":
+        check((row.get("xbType") or 0)==x["payload"]["xbType"],"登记后文档类型已变，请人工核实")
     origin=origins.get(x["id"])
     if origin is not None:
         origin.recheck(a,row,path)
@@ -780,18 +881,20 @@ def publish(s,x,a,*,origins,checks):
     origin=last_check(s,x,a,origins=origins,checks=checks)
     if not x["changed"]:
         return release(s,x,a,"unchanged")
+    # The first durable write intent closes the entire batch to replay.
+    save(s,x,status="submitting",write_step="unlocking",phase="publish")
     if origin is not None:
         origin.submitting(x["target"],x["size"],x["digest"])
-    # Durable intent before release. No I/O or model turn between the two writes.
-    save(s,x,status="submitting")
     actor(s,a)
     check(a.post(BASE+"setDocUnLock",dict(docId=x["doc"],logType=6),**headers(s)) is not False, "解锁未成功")
+    save(s,x,write_step="publishing")
+    actor(s,a)
     check(a.post(BASE+"addDocVersion",x["payload"],sourceName="项目文档",projectName=s["project"]) is not False, "未确认新版，禁止自动重传")
     current=a.file(x["parent"],x["id"])
     check(matches(s,x,current),"未核实新版，禁止自动重传")
     warning=origin.published(current,x["digest"]) if origin is not None else {}
     st=control.live(a,current)
-    save(s,x,status="verified",new_version=version(current),cloud_state=st["state"],**warning,
+    save(s,x,status="verified",write_step="verified",new_version=version(current),cloud_state=st["state"],**warning,
          message="" if st["state"]=="未锁定" else "新版已核实，当前有占用或状态未知，不再解锁")
 
 
@@ -804,15 +907,21 @@ def select_pending(s,file_ids,abort):
         check(len(ids)==len(file_ids),"file_ids 不能重复")
         check(ids<={x["id"] for x in pending},"文件不属于本会话或已完成，请核对 pending_file_ids")
         pending=[x for x in pending if x["id"] in ids]
-    if s.get("stage")==PREUPLOAD:
-        frozen=batch_items(s)
+    if s.get("stage") in CHECKPOINTS | {PREUPLOAD,"abort_check"}:
+        frozen=[x for x in batch_items(s) if x["status"]!="aborted"]
+        check(frozen,"本轮没有可处理文件，请核对会话")
         if file_ids is not None:
             check([x["id"] for x in pending]==[x["id"] for x in frozen],
-                  "预传中断，请按原 selected_file_ids 续传或放弃本轮，不能更换范围")
-        if not abort:
-            return frozen
+                  "此前操作中断，请按原 selected_file_ids 续传或放弃本轮，不能更换范围")
+        return frozen
     check(pending,"已无待处理文件，请查 edit_status，勿重复操作")
     return pending
+
+
+def can_finish_abort(s):
+    # Never re-release a successfully retired file or an uncertain unlock.
+    return s.get("stage")=="abort_check" and all(
+        x["status"]=="aborted" or known_registration(s,x) for x in batch_items(s))
 
 
 def start_batch(s,items,stage_name):
@@ -835,21 +944,73 @@ def close_batch(s,items,*,abort=False):
                   selection=items,action_name="abort" if abort else "commit")
 
 
-def finish(session_id, *, abort=False, remark="", remarks=None, queue_job="", file_ids=None):
+def external_evidence(s,x,r,st):
+    """A released or superseded draft may be retired locally, never published by this path."""
+    if (st["state"]!="未锁定" or not base_identity(s,x).same_file(r)
+            or x["name"]!=r.get("docName") or not r.get("rfsId")):
+        return False
+    old,new=x["version"],version(r)
+    return (base_identity(s,x).matches(r) or
+            (bool(re.fullmatch(r"V\d+",new)) and int(new[1:])>int(old[1:])
+             and str(r["rfsId"])!=str(x["rfs"])))
+
+
+def close_external(s,items):
+    """Explicit, session-wide acknowledgement. Never call release, register or publish."""
+    check(not s.get("queue_job") and all(x["status"] in EXTERNAL_STATES for x in items),
+          "仍有未核实的写入或排队任务，不能仅结束本地记录")
+    proof=[]
+    with documents.project(s["org"],s["pid"]) as api:
+        actor(s,api)
+        for x in items:
+            r=api.file(x["parent"],x["id"])
+            check(base_identity(s,x).same_file(r),"原文件身份已变，不能结束记录")
+            st=control.live(api,r)
+            check(external_evidence(s,x,r,st),"仍有锁或无法确认原文件已在外部处理，未结束记录")
+            proof.append((x,version(r),r["rfsId"]))
+        actor(s,api)
+    # 'handed_off' is terminal even for older clients sharing this journal.
+    now=time.time()
+    for x,v,ref in proof:
+        x["before_external_close"]=rdapi.pick(x,"status","message")
+        x.update(status="handed_off",resolution="external_closed",closed_at=now,cloud_version=v,
+                 closed_ref=ref,cloud_state="未锁定",message="已在外部处理，仅结束本地记录，保留本地稿")
+    s.update(closed_stage=s.get("stage"),stage="external_closed")
+    s.pop("batch_ids",None)
+    save(s)
+    return report(s,"external_closed")
+
+
+def finish(session_id, *, abort=False, remark="", remarks=None, queue_job="", file_ids=None, external_only=False):
     s=load(session_id)
     with exclusive(root()/session_id/"busy"):
         s=load(session_id)
         check(s.get("queue_job","")==queue_job or (abort and not queue_job and queue_recoverable(s)),
               "排队保留中，用 claim_edit_job 接手或 cancel_edit_job 取消")
+        if external_only:
+            check(external_only is True and abort and file_ids is None and not queue_job,
+                  "仅本地收尾须明确放弃整个会话，不传 file_ids")
+            pending=[x for x in s["items"] if x["status"] not in DONE]
+            check(pending,"会话已经结束")
+            return close_external(s,pending)
         items=select_pending(s,file_ids,abort)
+        checkpoint=s.get("stage") in CHECKPOINTS
         if abort:
-            check(s.get("stage") not in ("register","publish"),
+            resuming_abort=s.get("stage")=="abort_check"
+            check(s.get("stage")!="publish" and (not checkpoint or can_resume(s))
+                  and (not resuming_abort or can_finish_abort(s)),
                   "登记或提交结果未核实，请人工核对版本和锁，不自动解锁")
-            eligible=[x for x in items if x["status"] in PREUPLOAD_STATES | {"locked","preupload_blocked"}]
+            checked_abort=checkpoint or resuming_abort
+            eligible=items if checked_abort else [x for x in items if x["status"] in PREUPLOAD_STATES | {"locked","preupload_blocked"}]
             check(eligible and (file_ids is None or len(eligible)==len(items)),
                   "无可自动释放的会话项或选定项存在异常，请查 edit_status，勿重复操作")
-            start_batch(s,items,"abort")
-            with operation(s["org"],s["pid"]) as (_,run,_):
+            with operation(s["org"],s["pid"]) as (api,run,_):
+                if checked_abort:
+                    # Check the entire frozen selection before the first unlock.
+                    # release() repeats the individual lock check immediately before writing.
+                    for x in items:
+                        guard(s,x,api,False)
+                start_batch(s,items,"abort_check" if checked_abort else "abort")
                 run(s,eligible,cancel)
             if not all(x["status"] in DONE for x in items):
                 return report(s,"attention")
@@ -867,7 +1028,7 @@ def finish(session_id, *, abort=False, remark="", remarks=None, queue_job="", fi
             if resume:
                 # A pre-v1.5.20 COS-only checkpoint may have a 15–50 character log.
                 # It has not reached /doc/insert yet. Require an explicit shorter replacement.
-                if len(x["remark"])>rdapi.OPERATION_LOG_LIMIT:
+                if not checkpoint and len(x["remark"])>rdapi.OPERATION_LOG_LIMIT:
                     check(isinstance(value,str) and value.strip(),
                           f"旧会话日志过长，请为文件 {x['id']} 提供最多 {rdapi.OPERATION_LOG_LIMIT} 字的说明")
                     x["remark"]=operation_log(value)
@@ -885,17 +1046,19 @@ def finish(session_id, *, abort=False, remark="", remarks=None, queue_job="", fi
                 return all(run(s,items[i:i+WORKERS],task) for i in range(0,len(items),WORKERS))
             if not waves(s,a,run,partial(inspect_draft,origins=origins,checks=checks),selection=items):
                 return report(s,"blocked",selection=items)
-            start_batch(s,items,PREUPLOAD)
-            stopped=preupload(s,a,run,checks,origins)
-            if stopped is not None:
-                return stopped
-            # Commit the no-replay boundary before the first registration request.
-            s["stage"]="register"
-            save(s)
-            if not write_step(register) or not waves(s,a,run,partial(last_check,origins=origins,checks=checks)):
+            if not checkpoint:
+                start_batch(s,items,PREUPLOAD)
+                stopped=preupload(s,a,run,checks,origins)
+                if stopped is not None:
+                    return stopped
+            start_batch(s,items,"register_check")
+            if not write_step(register):
+                if any(x["status"]=="registering" for x in items):
+                    save(s,phase="register")
                 return report(s,"attention")
-            s["stage"]="publish"
-            save(s)
+            save(s,phase="publish_check")
+            if not waves(s,a,run,partial(last_check,origins=origins,checks=checks)):
+                return report(s,"attention")
             ok=write_step(publish)
             return close_batch(s,items) if ok else report(s,"attention")
 
@@ -918,7 +1081,7 @@ def status(session_id="", *, addresses=None):
                 active.append(dict(session_id=s["session_id"],project=s["project"],queue_job=s.get("queue_job",""),pending=count))
         return dict(status="local",sessions=active)
     s=load(session_id)
-    if can_resume(s):
+    if can_resume(s) or s.get("stage") in CHECKPOINTS | {"abort_check"}:
         # Checkpoint data from a running worker must not invite another commit.
         with exclusive(root()/session_id/"busy"):
             return inspect_status(load(session_id))
@@ -929,15 +1092,28 @@ def inspect_status(s):
     retry=can_resume(s)
     scope=batch_items(s)
     selected={x["id"] for x in scope}
+    pending=[x for x in s["items"] if x["status"] not in DONE]
+    external=bool(pending) and not s.get("queue_job")
+    releasable=bool(scope) and (retry or can_finish_abort(s) or (s.get("stage") in (None,"partial",PREUPLOAD) and
+        all(x["status"] in PREUPLOAD_STATES | {"locked","preupload_blocked"} for x in scope)))
     with documents.project(s["org"],s["pid"]) as a:
         check(s["account"]==a.h["crmId"] and s["user"]==a.h["userId"],"账号不匹配")
+        if s["epoch"]!=a.epoch or s.get("queue_job"):
+            external=releasable=retry=False
         for x in s["items"]:
             try:
                 r=a.file(x["parent"],x["id"])
                 st=control.live(a,r)
-                x.update(cloud_version=version(r),cloud_state=st["state"],matches_upload=matches(s,x,r))
-                if retry and x["id"] in selected:
-                    retry=(same_lock(s,x,st) and base_identity(s,x).matches(r) and s["epoch"]==a.epoch)
+                x.update(cloud_version=version(r),cloud_state=st["state"],matches_upload=matches(s,x,r),
+                         cloud_lock_time=st.get("lockTime"),same_lock=same_lock(s,x,st),
+                         base_unchanged=base_identity(s,x).matches(r))
+                if x["id"] in selected and x["status"] not in DONE:
+                    if not (x["same_lock"] and x["base_unchanged"]) or (releasable and manual_open(x["name"])):
+                        retry=releasable=False
+                if x["status"] not in DONE:
+                    x["external_close_allowed"]=(s["epoch"]==a.epoch and not s.get("queue_job") and
+                        x["status"] in EXTERNAL_STATES and external_evidence(s,x,r,st))
+                    external=external and x["external_close_allowed"]
                 if s["epoch"]!=a.epoch:
                     x["message"]="登录会话已变化，仅供核对"
                 elif x["status"] not in DONE:
@@ -948,14 +1124,18 @@ def inspect_status(s):
                     elif not same_lock(s,x,st):
                         x["message"]="无法确认原蓝锁，请核对客户端，不要提交或解锁"
             except Exception as e:
-                if x["id"] in selected:
-                    retry=False
+                if x["id"] in selected and x["status"] not in DONE:
+                    retry=releasable=False
+                if x["status"] not in DONE:
+                    external=False
                 x.update(cloud_state="无法核实",message=type(e).__name__)
         if retry:
             with ThreadPoolExecutor(1) as checks:
                 for x in scope:
                     try:
                         row=guard(s,x,a,checks=checks)
+                        if x["status"]=="staged":
+                            check((row.get("xbType") or 0)==x["payload"]["xbType"],"登记后文档类型已变，请人工核实")
                         path=local(s,x)
                         with path.open("rb") as f:
                             check(hashlib.file_digest(f,"sha256").hexdigest()==x["digest"],"本地稿已变化，停止续传")
@@ -964,7 +1144,15 @@ def inspect_status(s):
                     except Exception as exc:
                         x["message"]=str(exc)[:180] if isinstance(exc,ValueError) else type(exc).__name__
                         retry=False
-    return report(s,"inspected",retry=retry)
+    result=report(s,"inspected",retry=retry)
+    result.update(can_abort=releasable,can_close_external=external)
+    if releasable and s.get("stage")=="abort_check":
+        result.update(next_action="confirm_abort",requires_user_approval=True)
+    if external:
+        result.update(next_action="confirm_external_close",requires_user_approval=True)
+    if not pending:
+        result["next_action"]="done"
+    return result
 
 
 def queue_recoverable(s):

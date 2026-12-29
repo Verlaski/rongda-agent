@@ -1,10 +1,10 @@
 {
   "schema": 1,
-  "version": "1.5.22",
+  "version": "1.5.23",
   "repository": "https://github.com/Verlaski/rongda-agent",
   "release": {
-    "full": "rongda-agent-1.5.22.zip",
-    "cli": "rongda-cli-lite-1.5.22.zip"
+    "full": "rongda-agent-1.5.23.zip",
+    "cli": "rongda-cli-lite-1.5.23.zip"
   },
   "python_min": "3.11",
   "platforms": ["win32", "darwin"],

@@ -87,7 +87,13 @@ total 是本层筛选前总数，跨页筛选的 matched 是全部匹配数。in
 
 持锁期间逐份预传修改过的文件。临时断链按 1、2、4、8 秒附近的随机间隔换连接重试。首轮中断的文件延后，在其余文件完成首轮后补传一轮。每份每轮默认最多 5 次尝试（含首次），RONGDA_COS_ATTEMPTS_PER_PASS 可调为 1～20 次。全部预传完成才登记文件。核验基准版本、文件身份、可写性和本人本次锁后，解锁并立即提交新版。这两次请求之间仍有竞争窗口。不要同时在其他客户端编辑同一文件。同账号可沿用同一蓝锁，锁时间无法识别所有人工编辑。
 
-预传中断后先查 edit_status(session_id)。仅 stage=preupload_cos 且 safe_to_retry=true 时，可在原回传授权下用 commit_edit(session_id) 续传。沿用原副本和原日志，跳过已完成文件，中断的单份从头上传。仅在原指令仍有效、同一会话和相同文件内容时无需重复确认。requires_user_approval=false 不新增任何授权。不要循环调用。errors 和失败项里的 error_stage、error_type、error_detail 可定位授权、取路径、传输或校验异常。requires_manual_review=true 时交人工核实。cloud_mutated=false 表示尚未登记文件、解锁或写入新版，COS 上可能已有临时对象。preuploaded / to_upload 统计已预传份数和需上传的修订稿总数。
+遇到 SESSION_OVERLAP 时按 skipped[].blocking_session_ids 核对旧会话。仅处理已就绪的文件。all_or_nothing=true 时整组停止。旧会话重叠项不排队。
+
+register_check 为登记前复查，publish_check 为登记后升版前复查。逐项看 registered、write_step、same_lock、cloud_lock_time 和 base_unchanged。旧版 register 仅在本地记录能证明未发出登记或已拿到对应回执、尚未开始解锁时允许复核。核实后 can_abort 表示可以在用户明确放弃后用 abort_edit 释放原锁，仍会再查锁和版本。遇到未知写入或 publish 阶段禁止自动重放。
+
+若用户确认已在外部处理完整会话，查 edit_status 返回 can_close_external=true 后调用 abort_edit(session_id, external_only=true)，不要传 file_ids。全部待办都已无锁且身份和版本可核实时，才将整组标为 external_closed。仅结束本地记录，保留所有副本，不写云端。
+
+预传或登记复查中断后先查 edit_status(session_id)。仅 safe_to_retry=true 时，可在原回传授权下用 commit_edit(session_id) 续传。沿用原副本和原日志，跳过已完成文件，中断的单份从头上传。仅在原指令仍有效、同一会话和相同文件内容时无需重复确认。requires_user_approval=false 不新增任何授权。不要循环调用。errors 和失败项里的 error_stage、error_type、error_detail 可定位授权、取路径、传输或校验异常。requires_manual_review=true 时交人工核实。cloud_mutated=false 表示尚未登记文件、解锁或写入新版，COS 上可能已有临时对象。preuploaded / to_upload 统计已预传份数和需上传的修订稿总数。
 
 ## batch · 一次处理多份稿件
 
@@ -159,8 +165,8 @@ CLI 等价命令：edit wait 地址1 地址2 --mode edit --timeout 10800 --hold-
 | LOCK_CHANGED、同名人工窗口或登录变化 | 停止，不接管人工编辑。核对原账号和客户端。 |
 | ready / locked | 整批 ready 且修改已核实时才首次提交。用户放弃时用 abort_edit。 |
 | partial | 本轮选中项已完成，核对 pending_file_ids，剩余文件沿用原会话。 |
-| staging / cos_ready / preupload_failed / preupload_blocked | 分别为预传中或中断、已预传、断链重试耗尽、预传受阻。仅会话 stage=preupload_cos 且 safe_to_retry=true 可原会话续传。旧记录没有该标记时勿重放。 |
-| registering / staged | 文件登记结果不明或已登记，均未证明新版写入。stage=register 或 publish 时不得重放。 |
+| staging / cos_ready / preupload_failed / preupload_blocked | 分别为预传中或中断、已预传、断链重试耗尽、预传受阻。仅在 edit_status 明确返回 safe_to_retry=true 时按原范围续传。旧记录没有该标记时勿重放。 |
+| registering / staged | 文件登记结果不明或已登记，均未证明新版写入。registering 禁止重放。staged 已保存存储编号，仅在核实原会话后复用。 |
 | acquiring / releasing / submitting / unverified | 中断或响应不明确。用 edit_status、list_versions 和 file_status 核对。matches_upload=true 表示当前版本匹配预传目标。不要重复提交或盲目解锁。 |
 | attention | 部分完成或需核对。报告每份文件的状态、保留稿路径和人工待办。已成功项不回滚。 |
 

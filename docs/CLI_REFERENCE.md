@@ -77,7 +77,9 @@
 - 只在整体 ready 后编辑各项 local_path，保留原路径与格式，核对内容并关闭文件。保存 session_id。用户要求回传时用 `edit commit 会话编号 --remark "更新采购说明"`。逐文件说明用 `--remarks @说明.json`，内容如 `{"30":"修订说明","31":"更新附表"}`，键取文件行 id，每项最多 14 字。
 - 分步回传用 `edit commit 会话编号 --file-ids 30 31 32`，仅放弃某份用 `edit abort 会话编号 --file-ids 33`。使用文件行 id。只关闭选定文件，其他稿件原地继续编辑。partial 表示本轮完成，remaining 中的文件仍待处理。正常情况下省略 --file-ids 处理全部未完成项。预传中断后续传仅限原 selected_file_ids。
 - 用户放弃时用 `edit abort 会话编号`，仅尝试释放本次可确认的锁，保留副本。中断后用 `edit status` 找回未完会话、`edit status 会话编号` 查云端。verified 已核验新版，unchanged 为未修改并解锁。
-- 逐份持锁预传，临时断链换连接退避重试，首轮结束后仅补传中断文件。每份每轮默认最多 5 次尝试，可通过 RONGDA_COS_ATTEMPTS_PER_PASS 调整为 1～20 次。仅 stage=preupload_cos 且 safe_to_retry=true 可在原授权内用 `edit commit 会话编号` 继续。保留原稿，自动沿用原日志，跳过已预传文件。已授权的原请求无需重复确认，不要循环调用。登记、解锁或提交结果不明时逐项核对，不整批重试，不改用普通上传。
+- 逐份持锁预传，临时断链换连接退避重试，首轮结束后仅补传中断文件。每份每轮默认最多 5 次尝试，可通过 RONGDA_COS_ATTEMPTS_PER_PASS 调整为 1～20 次。仅 `edit status 会话编号` 核实 safe_to_retry=true 后，可在原授权内用 `edit commit 会话编号` 继续。保留原稿，自动沿用原日志，跳过已预传文件。已授权的原请求无需重复确认，不要循环调用。登记、解锁或提交结果不明时逐项核对，不整批重试，不改用普通上传。
+- 旧会话重叠项列出 blocking_session_ids，不排队。登记前后复查中断时复用已核实的存储编号。can_abort=true 且用户明确放弃时用 `edit abort 会话编号`。原会话的提交范围保持不变。
+- 仅在用户明确确认已在桌面端完成处理且 can_close_external=true 时用 `edit abort 会话编号 --external-only`，不传 --file-ids。整组在线复核后只结束本地记录，保留本地稿。
 - 同账号人工编辑可能共用蓝锁。版本或锁变化时保留本地稿，告知用户核对。预传在锁内完成，解锁与登记版本是两个连续请求，批量操作可能部分成功。
 
 ## 变更文档与设置

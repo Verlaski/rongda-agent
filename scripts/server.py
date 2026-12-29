@@ -456,7 +456,7 @@ def begin_edit(files:Annotated[list[str], Field(min_length=1,description="同项
                queue_occupied:Annotated[StrictBool,Field(description="用户明确要求被占用时排队才设 true。等待默认3小时，取锁保留10分钟，可调整。")]=False,
                timeout:Annotated[int,Field(ge=0,description="未指定时省略，默认10800秒，只有用户明确无限等待才传0。")]=10800,
                hold_seconds:Annotated[int,Field(gt=0,description="排队取锁后等待接手的秒数。")]=600)->dict[str,Any]:
-    """明确编辑云端原件时直接一次传全组，自动预检、取锁和下载，勿先查状态或拆分。已取稿的文件会核实并沿用。直接编辑 ready 的 local_path，skipped 单列占用人或失败原因，不重复取稿。用户要求排队用 queue_occupied=true，未指定期限时省略 timeout 和 hold_seconds。已返回 queue 勿另排。多会话按各自 session_id 处理。核实原任务再沿用 existing_session。用户明确回传才 commit_edit，放弃用 abort_edit。"""
+    """明确编辑云端原件时直接一次传全组，自动预检、取锁和下载，勿先查状态或拆分。直接编辑 ready 的 local_path。skipped 单列被占用和旧会话重叠项，后者按 blocking_session_ids 核对，勿重取或排队。用户要求排队用 queue_occupied=true，未指定期限时省略 timeout 和 hold_seconds。已返回 queue 勿另排。多会话按各自 session_id 处理。核实原任务再沿用 existing_session。用户明确回传才 commit_edit，放弃用 abort_edit。"""
     import edits
     opts=host_antigravity.queue_options(app) if queue_occupied else {}
     result=edits.begin(files,all_or_nothing=all_or_nothing,queue_occupied=queue_occupied,
@@ -469,23 +469,24 @@ def begin_edit(files:Annotated[list[str], Field(min_length=1,description="同项
 @app.tool(annotations=write,title="荣大 · 提交编辑",meta=UI)
 def commit_edit(session_id:EditID,remark:Remark="",remarks:Annotated[dict[str,Remark]|None,Field(description="仅本轮选定文件的行 id 字符串对应操作日志，优先于统一 remark。")]=None,
                 brief:BriefReceipt=None,file_ids:FileIDs=None)->dict[str,Any]:
-    """仅用户明确要求回传才调用。只确认部分时一次传 file_ids，只需关闭选中的副本。partial 表示本轮完成，remaining 仍在原会话继续编辑，未经确认不提交。持锁预传，临时断链自动重试并在批末补传。逐项看 verified/unchanged。中断查 edit_status，仅 stage=preupload_cos 且 safe_to_retry=true 时按原授权和原 selected_file_ids 续传，无需重复确认。登记、解锁或提交不明时停下人工核对，严禁重放。"""
+    """仅用户明确要求回传才调用。只确认部分时一次传 file_ids，只需关闭选中的副本。partial 表示本轮完成，remaining 仍在原会话继续编辑，未经确认不提交。持锁预传，临时断链自动重试并在批末补传。逐项看 verified/unchanged。中断查 edit_status，仅 safe_to_retry=true 时按原授权和原 selected_file_ids 续传，复用已预传和已登记的文件，无需重复确认。登记、解锁或提交不明时停下人工核对，严禁重放。"""
     import edits
     result=edits.finish(session_id,remark=remark,remarks=remarks,file_ids=file_ids)
     return present(result,compact(brief,result),outlines.receipt)
 
 
 @app.tool(annotations=write,title="荣大 · 放弃编辑",meta=UI)
-def abort_edit(session_id:EditID,file_ids:FileIDs=None)->dict[str,Any]:
-    """用户明确放弃编辑才调用。只放弃部分时传 file_ids，不上传，保留本地稿，仅释放选中且可核实的蓝锁。未确认回传的文件可继续持锁，无需放弃。"""
+def abort_edit(session_id:EditID,file_ids:FileIDs=None,
+               external_only:Annotated[StrictBool,Field(description="用户确认已在外部处理整个会话才传 true。在线核实全部待办均未锁定后只结束本地记录，不能同时传 file_ids。")]=False)->dict[str,Any]:
+    """用户明确放弃才调用。可用 file_ids 只释放选中且可核实的原锁，保留本地稿。外部已处理用 external_only=true，不解锁、不上传。"""
     import edits
-    return edits.finish(session_id,abort=True,file_ids=file_ids)
+    return edits.finish(session_id,abort=True,file_ids=file_ids,external_only=external_only)
 
 
 @app.tool(annotations=read,title="荣大 · 核对编辑会话")
 def edit_status(session_id:EditID="",addresses:Annotated[list[str]|None,Field(min_length=1,
     description="找回会话时一次传原组完整文件地址，允许多组完整会话，和 session_id 二选一。")]=None)->dict[str,Any]:
-    """已知地址找回原会话和本地路径直接传 addresses，勿先列会话。无参数列当前账号本机未完结会话。传编号核对各项版本、锁和提交结果。仅 stage=preupload_cos 且 safe_to_retry=true 表示可用原会话续传。不会重新提交或解锁。"""
+    """已知地址找回原会话和本地路径直接传 addresses，勿先列会话。无参数列当前账号本机未完结会话。传编号核对各项版本、实时锁和登记结果。safe_to_retry=true 才能按原授权续传。can_abort 表示可申请释放原锁，can_close_external 表示可请用户确认只结束本地记录。此查询不提交、不解锁。"""
     import edits
     return edits.status(session_id,addresses=addresses)
 

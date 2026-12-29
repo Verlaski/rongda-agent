@@ -1,4 +1,7 @@
 from functools import lru_cache
+from concurrent.futures import Future
+from contextlib import closing, nullcontext
+import json, os, random, sqlite3, threading, time, uuid
 import platform_store as store
 from pathlib import Path
 import httpx,auth,logging,tempfile
@@ -25,30 +28,141 @@ def tls_context():
     return httpx.create_ssl_context()
 
 
+READ_PATHS = frozenset({
+    "/rfs/downloadOuterNet","/rfs/downloadOuterNetByDocId","/global/org/v420/getOrgInfosByCrmId",
+    "/sys/getUserId","/sys/v350/userInfo","/info/project/getProjectIdAndNameList",
+    "/doc/project/auditAndLockDocStatus","/doc/project/docStatus","/doc/project/query",
+    "/doc/project/get","/doc/project/v355/getDocVersionList","/doc/validateFilePermByUserId",
+    "/doc/lock/doc/getDocLockInfo","/doc/project/v345/queryFileByCondition","/doc/project/queryDir",
+    "/doc/project/getFileInfo","/doc/project/getDocAttributeInfo","/doc/project/otherDocStatus",
+})
+_pending_users={}
+_user_lock=threading.Lock()
+
+
+def _settings():
+    try:
+        attempts=int(os.getenv("RONGDA_READ_ATTEMPTS","4"))
+        delay=float(os.getenv("RONGDA_READ_BACKOFF","0.5"))
+    except ValueError:
+        raise ValueError("只读重试配置无效") from None
+    check(1<=attempts<=10 and 0<=delay<=10,"只读尝试次数应为 1～10，退避基数应为 0～10 秒")
+    return attempts,delay
+
+
+class RequestFailure(RuntimeError):
+    def __init__(self,path,history):
+        self.api_error={**history[-1],"attempts":len(history),"history":history}
+        super().__init__(path+" 请求异常 "+history[-1]["error_type"])
+
+
+def _record_failure(event):
+    # Bounded, process-safe local diagnostics. Never serialize headers, URLs,
+    # file/project identifiers, payloads, response bodies or exception messages.
+    try:
+        folder=store.state_dir()
+        folder.mkdir(parents=True,exist_ok=True)
+        with closing(sqlite3.connect(folder/"api-diagnostics.sqlite3",timeout=.15)) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS errors(id INTEGER PRIMARY KEY,event TEXT)")
+            db.execute("INSERT INTO errors(event) VALUES (?)",(json.dumps(event,ensure_ascii=False),))
+            db.execute("DELETE FROM errors WHERE id <= (SELECT MAX(id)-512 FROM errors)")
+    except Exception:
+        pass  # A diagnostic failure must never change a request outcome.
+
+
+def _failure(path,exc,attempt,elapsed):
+    status=getattr(getattr(exc,"response",None),"status_code",None)
+    retry=isinstance(exc,(httpx.NetworkError,httpx.TimeoutException,httpx.RemoteProtocolError,
+                          httpx.ProxyError)) or status in (408,500,502,503,504)
+    causes=[]
+    current=exc
+    while current is not None and len(causes)<6:
+        causes.append(type(current).__name__)
+        current=current.__cause__ or current.__context__
+    detail=f"HTTP {status}" if status else "响应格式异常或客户端错误"
+    if isinstance(exc,httpx.TransportError):
+        match=_transport_detail(exc)
+        detail=match[1] if match else "业务接口传输异常"
+        if (match and not match[2]) or (isinstance(exc,httpx.ProxyError) and "407" in str(exc)):
+            retry=False
+    return dict(endpoint=path if path in READ_PATHS or path in {
+        "/doc/insert","/doc/project/addDocVersion","/doc/project/setDocUnLock","/doc/project/setDocLock"
+    } else "other",attempt=attempt,elapsed_ms=round(elapsed*1000),time=time.time(),
+        error_type=type(exc).__name__,error_detail=detail,causes=causes,http_status=status,
+        transient=retry,new_connection=attempt>1)
+
+
+def _client():
+    return httpx.Client(timeout=30,verify=tls_context())
+
+
 class API:
     def __init__(self,org=0,project=0):
-        self.client=httpx.Client(timeout=30, verify=tls_context())
+        self.login_epoch=auth.generation()
         s=auth.load()
         self.h={k:str(v or 0) for k,v in s.items()}
         self.h.update(v='653',loginType='web',projectId=str(project),Origin=auth.BASE,Referer=auth.BASE+'/')
         if org:self.h.update(orgId=str(org),userId='0')
-        if org or (self.h['orgId']!='0' and self.h['userId']=='0'):
-            result=self.post('/sys/getUserId',dict(orgId=int(self.h['orgId'])))
-            if isinstance(result,dict):result=result.get('userId') or result.get('id')
-            check(result,'未解析组织用户编号')
-            self.h['userId']=str(result)
+        self.client=_client()
+        try:
+            if org or (self.h['orgId']!='0' and self.h['userId']=='0'):
+                self.h["userId"]=self._resolve_user()
+        except BaseException:
+            self.client.close()
+            raise
+
+    def _resolve_user(self):
+        # Coalesce only in-flight reads. No cross-login cache, no shared clients.
+        key=(self.login_epoch,self.h["crmId"],self.h["orgId"],self.h["token"])
+        promise=Future()
+        with _user_lock:
+            shared=_pending_users.setdefault(key,promise)
+        if shared is promise:
+            try:
+                result=self.post("/sys/getUserId",dict(orgId=int(self.h["orgId"])))
+                if isinstance(result,dict):
+                    result=result.get("userId") or result.get("id")
+                check(result,"未解析组织用户编号")
+                promise.set_result(str(result))
+            except BaseException as exc:
+                promise.set_exception(exc)
+            finally:
+                with _user_lock:
+                    del _pending_users[key]
+        result=shared.result()
+        check(self.login_epoch==auth.generation(),"账号已变化，请重新查询")
+        return result
+
     def post(self,path,data=None,params=None,*,_single_request=False,**kw):
         payload=dict(data=data or {},**kw)
         for k in ('token','loginType','userId','projectId','orgId','crmId'):payload.setdefault(k,self.h[k])
-        attempts=3 if not _single_request and path in ('/rfs/getStsUploadPath','/rfs/downloadOuterNet','/rfs/downloadOuterNetByDocId','/global/org/v420/getOrgInfosByCrmId','/sys/getUserId','/info/project/getProjectIdAndNameList','/doc/project/auditAndLockDocStatus','/doc/project/docStatus','/doc/project/query','/doc/project/get','/doc/project/v355/getDocVersionList','/doc/validateFilePermByUserId') else 1
-        for attempt in range(attempts):
-          try:
-            resp=self.client.post(auth.BASE+path,headers=self.h,json=payload,params=params,timeout=30)
-            resp.raise_for_status()
-            j=resp.json()
-            break
-          except Exception as e:
-            if attempt+1==attempts:raise RuntimeError(path+' 请求异常 '+type(e).__name__) from None
+        attempts,base=_settings() if path in READ_PATHS and not _single_request else (1,0)
+        history=[]
+        for attempt in range(1,attempts+1):
+            if attempt>1:
+                check(self.login_epoch==auth.generation(),"账号已变化，取消重试")
+            start=time.monotonic()
+            try:
+                # Never close or replace the shared pool under a sibling worker.
+                with (nullcontext(self.client) if attempt==1 else closing(_client())) as client:
+                    resp=client.post(auth.BASE+path,headers=self.h,json=payload,params=params,timeout=30)
+                    resp.raise_for_status()
+                    j=resp.json()
+                    if not isinstance(j,dict):
+                        raise ValueError("无效业务响应")
+                break
+            except Exception as exc:
+                event=_failure(path,exc,attempt,time.monotonic()-start)
+                again=attempt<attempts and event["transient"]
+                delay=min(10,base*2**(attempt-1))*random.uniform(.75,1.25) if again else 0
+                event.update(request_id=history[0]["request_id"] if history else uuid.uuid4().hex,
+                             retry_in_ms=round(1000*delay))
+                history.append(event)
+                _record_failure(event)
+                if not again:
+                    raise RequestFailure(path,history) from None
+                if delay:
+                    time.sleep(delay)
         if str(j.get('code'))!='0':
             raise ValueError(path+' 返回 '+str(j.get('code'))+' '+str(j.get('msg',''))[:120].replace(self.h['token'],'***'))
         return j.get('data')
@@ -181,6 +295,18 @@ _COS_CODES = {"ExpiredToken","TokenExpired","RequestExpired","AccessDenied","Inv
               "ServiceUnavailable","NoSuchBucket","NoSuchUpload","InvalidArgument","InvalidPart"}
 
 
+def _transport_detail(exc):
+    import re
+    chain=[]
+    while exc is not None and len(chain)<8:
+        chain.append(type(exc).__name__+" "+str(exc))
+        exc=exc.__cause__ or exc.__context__
+    text=" ".join(chain)
+    for kind,pattern,detail,retry in _TRANSPORT_ERRORS:
+        if re.search(pattern,text,re.I):
+            return kind,detail,retry
+
+
 def cos_issue(exc, stage="cos", part=None):
     import re
     if isinstance(exc,PreuploadError):
@@ -236,11 +362,11 @@ def cos_issue(exc, stage="cos", part=None):
                type(item).__name__ in ("CosClientError","ProtocolError","MaxRetryError")
                for item in chain):
         return result
-    text=" ".join(type(item).__name__+" "+str(item) for item in chain)
-    for kind,pattern,detail,retry in _TRANSPORT_ERRORS:
-        if re.search(pattern,text,re.I):
-            result.update(error_type=kind,error_detail=detail,retryable=retry)
-            return result
+    match=_transport_detail(exc)
+    if match:
+        kind,detail,retry=match
+        result.update(error_type=kind,error_detail=detail,retryable=retry)
+        return result
     if stage=="credentials":
         result.update(error_detail="临时授权请求失败")
     return result

@@ -858,8 +858,13 @@ function render(d){
   const states={handed_off:'已交给桌面端 · 请本人接手',staging:'预传结果待核实',conflict:'版本或锁已变化 · 保留本地稿',ready:'已锁定 · 请编辑本地副本',completed:'编辑已完成',attention:'请逐项核对',blocked:'编辑已停止',aborted:'已放弃编辑',verified:'新版已核验',unchanged:'未修改 · 已解锁',not_started:'未开始',staged:'已预传 · 未提交',locked:'已加锁',unverified:'结果待核实',inspected:'会话状态'}
   Object.assign(states,{cos_ready:'已预传 · 待登记',preupload_failed:'预传中断',preupload_blocked:'预传已停止',registering:'文件登记结果待核实',releasing:'解锁结果待核实',submitting:'提交结果待核实'})
   states.existing_session='已找到原编辑会话'
+  states.staged='已登记存储 · 待升版'
+  states.external_closed='外部已处理 · 本地会话已结束'
   if(d.selected_file_ids&&['partial','completed','aborted'].includes(d.status))states[d.status]=stepSummary(d)
   if(d.status==='blocked'&&d.locks_acquired===0)states.blocked=d.reason==='FILE_OCCUPIED'?'文件被占用，整批未取稿':'请核对取稿条件'
+  if(d.reason==='SESSION_OVERLAP')states.blocked='与旧会话重叠 · 尚未取稿'
+  if(d.status==='attention'&&d.stage==='publish_check')states.attention='存储已登记 · 升版前复查中断'
+  if(d.status==='attention'&&d.stage==='register_check')states.attention='登记前复查中断'
   const skipped=d.skipped||[]
   const prior=(d.existing_sessions||[]).flatMap(s=>s.items.map(x=>({...x,reused:true,session_id:s.session_id})))
   const rows=[...skipped,...d.items,...prior]
@@ -885,11 +890,23 @@ function render(d){
   if(d.stage==='preupload_cos'){
    box.append(el('div','本轮已预传 '+d.preuploaded+' / '+d.to_upload+' 份修订稿，尚未登记新版。'+
     (d.safe_to_retry?'网络恢复后可按原授权续传剩余文件，请保留原稿和编辑锁。':'请先核对本地稿、版本和锁，暂勿重传。'),'hint'))
+  }else if(d.stage==='publish_check'||d.stage==='register_check'){
+   box.append(el('div','已登记 '+d.registered+' / '+d.to_upload+' 份修订稿，尚未解锁或升版。'+
+    (d.safe_to_retry?'可沿用原会话，已登记的文件不会重复上传。':'先查 edit_status 核实版本和原锁，保留本地稿。'),'hint'))
+  }else if(d.stage==='abort_check'){
+   box.append(el('div','释放原锁时中断。先查 edit_status，已完成的解锁不会重发。','hint'))
   }else if(d.stage==='register'||d.stage==='publish'){
    box.append(el('div','已进入'+(d.stage==='register'?'文件登记':'解锁提交')+'阶段，请逐项核对，勿重复提交。','hint'))
   }
   const list=el('div',null,'scroll')
   for(const x of rows){
+   if(x.reason==='SESSION_OVERLAP'){
+    const item=el('section',null,'fileCheck unknown')
+    item.append(el('strong',x.name),el('span','旧会话未结束'),
+     el('small',[x.version,x.message,...(x.blocking_session_ids||[])].filter(Boolean).join(' · ')))
+    list.append(item)
+    continue
+   }
    if(d.selected_file_ids&&['verified','unchanged','aborted'].includes(x.status)&&!x.message&&!x.origin_warning){
     const item=el('section',null,'fileCheck available step editItem')
     const label={verified:'已回传',unchanged:'未改解锁',aborted:'已放弃'}[x.status]
@@ -925,9 +942,10 @@ function render(d){
     continue
    }
    const item=el('section',null,'review editItem')
-   const label=x.reused?'沿用原副本':x.status==='ready'&&d.status!=='ready'?(d.status==='existing_session'?'原会话副本':'待处理'):states[x.status]||x.status
+   const label=x.resolution==='external_closed'?'仅结束本地记录':x.reused?'沿用原副本':x.status==='ready'&&d.status!=='ready'?(d.status==='existing_session'?'原会话副本':'待处理'):states[x.status]||x.status
    item.append(el('b',x.name),el('div',[x.version,x.new_version&&'→ '+x.new_version,label,x.cloud_state].filter(Boolean).join('  '),'hint'))
-   if(x.message)item.append(el('div',x.message,x.preflight==='available'?'hint':'lock'))
+   if(x.message)item.append(el('div',x.message,x.preflight==='available'||x.resolution==='external_closed'?'hint':'lock'))
+   if(x.api_error)item.append(el('div',x.api_error.error_detail+' · 已尝试 '+x.api_error.attempts+' 次','hint'))
    if(x.error_type&&x.cos_attempts)item.append(el('small','累计预传 '+x.cos_attempts+' 次'+(x.part_number?' · 第 '+x.part_number+' 片':'')))
    if(x.remark&&x.status==='verified')item.append(el('div',x.remark))
    if(x.session_id)item.append(el('div','会话 '+x.session_id.slice(-6)+(x.draft_only?' · 只改不传':''),'hint'))
@@ -1131,10 +1149,14 @@ function editSummary(d){
  const n=d.items.length
  const skipped=d.skipped||[]
  const busy=skipped.filter(x=>x.reason==='FILE_OCCUPIED').length
+ const overlap=skipped.filter(x=>x.reason==='SESSION_OVERLAP').length
  const parts=d.reused?['沿用 '+d.reused+' 份',n>d.reused&&'新取 '+(n-d.reused)+' 份']:['已取稿 '+n+' 份']
- return [...parts,busy&&!d.queue&&busy+' 份被占用',skipped.length>busy&&(skipped.length-busy)+' 份未取稿',d.queue&&queueSummary(d.queue)].filter(Boolean).join(' · ')
+ return [...parts,busy&&!d.queue&&busy+' 份被占用',overlap&&overlap+' 份旧会话待核对',skipped.length>busy+overlap&&(skipped.length-busy-overlap)+' 份未取稿',d.queue&&queueSummary(d.queue)].filter(Boolean).join(' · ')
 }
 function summarize(d){
+ if(d.view==='edit'&&d.status==='external_closed')return '本地会话已结束 · '+d.items.length+' 份保留原稿'
+ if(d.view==='edit'&&d.reason==='SESSION_OVERLAP')return '旧会话未结束 · 尚未取稿'
+ if(d.view==='edit'&&d.status==='attention'&&['register_check','publish_check'].includes(d.stage))return '已登记 '+d.registered+'/'+d.to_upload+' 份 · 暂未升版'
  if(d.view==='edit'&&d.selected_file_ids&&['partial','completed','aborted'].includes(d.status))return stepSummary(d)
  if(d.view==='downloads')return downloadLabel(d)
  const place=[d.project,d.folders?.at?.(-1)?.name].filter(Boolean).join(' / ')
