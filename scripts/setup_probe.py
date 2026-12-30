@@ -44,7 +44,7 @@ def _cli(command, env, scripts, timeout):
         raise ProbeError("CLI 依赖缺失：" + "、".join(missing) if missing else "CLI 环境未就绪，请核对系统和 Python 版本。")
 
 
-def _handshake(proc, report, antigravity):
+def _handshake(proc, report, antigravity, *, kimi_work=False):
     sequence = 0
 
     def request(method, params=None, *, notify=False):
@@ -61,10 +61,11 @@ def _handshake(proc, report, antigravity):
             raw = proc.stdout.readline()
             _check(raw, f"MCP 在 {method} 阶段提前退出，请检查核心及依赖。")
             reply = json.loads(raw)
+            _check(isinstance(reply, dict), "MCP 响应格式无效。")
             if "method" in reply and "id" not in reply:
                 continue  # Server notifications can precede a reply.
             result = reply.get("result")
-            _check(reply.get("id") == sequence and reply.get("jsonrpc") == "2.0" and
+            _check("error" not in reply and reply.get("id") == sequence and reply.get("jsonrpc") == "2.0" and
                    isinstance(result, dict) and not result.get("isError"), f"MCP {method} 返回异常。")
             return result
 
@@ -76,6 +77,8 @@ def _handshake(proc, report, antigravity):
     _check(init.get("serverInfo", {}).get("name") == "rongda", "MCP 服务名称与荣大不符。")
     request("notifications/initialized", notify=True)
     listing = request("tools/list")["tools"]
+    _check(isinstance(listing, list) and all(isinstance(t, dict) and isinstance(t.get("name"), str)
+                                            for t in listing), "MCP 工具列表格式无效。")
     tools = {tool["name"]: tool for tool in listing}
     report["tools"] = len(tools)
     _check(len(tools) == len(listing), "MCP 工具列表有重名。")
@@ -84,6 +87,8 @@ def _handshake(proc, report, antigravity):
     report["model_tools"] = len(model)
     missing = REQUIRED - model.keys()
     _check(not missing, "缺少荣大工具：" + "、".join(sorted(missing)))
+    if kimi_work:
+        _check("rongda_live_panel" in model, "Kimi Work 启动器缺少实时面板工具。")
     props = tools["list_documents"]["inputSchema"]["properties"]
     report["directory_filters"] = {"folders_only", "prefix", "include_counts"} <= props.keys()
     report["panel"] = PANEL in tools
@@ -122,21 +127,39 @@ def _handshake(proc, report, antigravity):
     report["resources"] = len(resources)
 
 
-def _mcp(command, env, scripts, timeout, report, antigravity):
+def check_timeout():
+    value = os.environ.get("RONGDA_CHECK_TIMEOUT", "30")
+    _check(value.isdecimal() and len(value) <= 20 and int(value) <= threading.TIMEOUT_MAX,
+           "RONGDA_CHECK_TIMEOUT 应为系统支持的非负秒数，0 表示不限时。")
+    return int(value) or None
+
+
+def _stdio(command, env, scripts, timeout, report, *, antigravity=False, kimi_work=False):
     # Use the registered stdio entry point. Wait for each response before EOF.
-    with subprocess.Popen([*command, "server.py"], cwd=scripts, env=env, stdin=subprocess.PIPE,
+    with subprocess.Popen(command, cwd=scripts, env=env, stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
         expired = threading.Event()
 
         def cancel():
             expired.set()
-            proc.kill()
+            # start.cjs and its Python child inherit the same stdout pipe. Killing
+            # just Node would leave readline() blocked on the child.
+            if kimi_work and os.name == "nt" and proc.poll() is None:
+                try:
+                    taskkill = Path(os.environ["SystemRoot"]) / "System32/taskkill.exe"
+                    subprocess.run([str(taskkill), "/PID", str(proc.pid), "/T", "/F"],
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, timeout=5)
+                except (KeyError, OSError, subprocess.SubprocessError):
+                    pass
+            if proc.poll() is None:
+                proc.kill()
 
         timer = threading.Timer(timeout, cancel) if timeout else None
         if timer:
             timer.start()
         try:
-            _handshake(proc, report, antigravity)
+            _handshake(proc, report, antigravity, kimi_work=kimi_work)
             proc.stdin.close()
             _check(proc.wait() == 0, "MCP 服务未能正常退出。")
         finally:
@@ -149,6 +172,22 @@ def _mcp(command, env, scripts, timeout, report, antigravity):
             if expired.is_set():
                 raise subprocess.TimeoutExpired(command, timeout)
     report.update(mcp=True, sidebar=antigravity)
+
+
+def probe_kimi(command, env, folder):
+    """Exercise the installed Kimi launcher independently of the Python core."""
+    report = dict(ok=False, tools=0, mode="local_stdio")
+    try:
+        timeout = check_timeout()
+        _stdio(command, env, folder, timeout, report, kimi_work=True)
+        report["ok"] = True
+    except ProbeError as exc:
+        report["error"] = str(exc)
+    except subprocess.TimeoutExpired:
+        report["error"] = f"Kimi Work 启动器自检超过 {timeout} 秒，可调大 RONGDA_CHECK_TIMEOUT 或设为 0。"
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError, RecursionError):
+        report["error"] = "Kimi Work 启动器无法启动或返回格式不正确。"
+    return report
 
 
 def probe(root: Path, *, cli_only=False, antigravity=False) -> dict:
@@ -168,10 +207,7 @@ def probe(root: Path, *, cli_only=False, antigravity=False) -> dict:
         python = _python(root)
         _check(python.is_file(), "缺少 .venv 内的 Python 解释器。")
         _check((scripts/"rongda.py").is_file(), "缺少荣大 CLI 入口。")
-        value = os.environ.get("RONGDA_CHECK_TIMEOUT", "30")
-        _check(value.isdecimal() and int(value) <= threading.TIMEOUT_MAX,
-               "RONGDA_CHECK_TIMEOUT 应为系统支持的非负秒数，0 表示不限时。")
-        timeout = int(value) or None
+        timeout = check_timeout()
         env = os.environ.copy()
         for key in ("PYTHONPATH", "PYTHONHOME", "RONGDA_HOST", "RONGDA_TOKEN"):
             env.pop(key, None)
@@ -184,7 +220,7 @@ def probe(root: Path, *, cli_only=False, antigravity=False) -> dict:
             _check((scripts/"server.py").is_file(), "缺少 MCP 入口，请安装完整版。")
             if antigravity:
                 env["RONGDA_HOST"] = "antigravity"
-            _mcp(command, env, scripts, timeout, report, antigravity)
+            _stdio([*command, "server.py"], env, scripts, timeout, report, antigravity=antigravity)
         report["ok"] = True
     except ProbeError as exc:
         report.update(stage=stage, error=str(exc))

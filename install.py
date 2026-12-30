@@ -61,12 +61,16 @@ def selection(args, detected):
 def resolve_root(args, hosts):
     if args.target:
         return args.target.expanduser().resolve()
+    parent = Path(os.environ.get("LOCALAPPDATA") or Path.home()/".local/share")
     if args.isolated:
         if len(hosts) != 1:
             raise ValueError("--isolated 需要指定一个宿主。")
-        parent = Path(os.environ.get("LOCALAPPDATA") or Path.home()/".local/share")
         return (parent / "Rongda/hosts" / hosts[0]).resolve()
-    return Path(MANIFEST["shared_root"]).expanduser().resolve()
+    shared = Path(MANIFEST["shared_root"]).expanduser().resolve()
+    if hosts == ["kimi-work"] and sys.platform == "win32":
+        import setup_kimi
+        return setup_kimi.existing_root(shared, (parent / "Rongda/hosts/kimi-work").resolve())
+    return shared
 
 
 def ag_config():
@@ -97,8 +101,6 @@ def inspect_host(name, root, config):
                 "config": str(directory)}
     if name == "kimi-work":
         import setup_kimi
-        if not shutil.which("node.exe"):
-            return {"status":"unavailable", "reason":"Kimi Work 插件需要可用的 node.exe。"}
         return setup_kimi.inspect(root)
     import setup_hosts
     return setup_hosts.inspect(name,core.launch(root),config)
@@ -140,7 +142,14 @@ def register(name, root, args):
             path.write_bytes(base64.b64decode(value) if key.endswith(".png") else value.encode())
         if name == "kimi-work":
             import setup_kimi
-            return setup_kimi.register(root,src,replace=args.replace)
+            node_info = setup_kimi.ensure_node_runtime(replace=args.replace)
+            if node_info.get("status") != "ready":
+                raise ValueError("未找到可运行的 node.exe，已中止插件注册，核心已保留。")
+            entry = setup_kimi.register(root,src,replace=args.replace)
+            entry["node_runtime"] = node_info
+            if entry["status"] != "manual" and not setup_kimi.verify_launcher(root, entry, payload.TEMPLATES[name]):
+                entry["status"] = "attention"
+            return entry
         import setup_antigravity as ag
         ag.HERE = src
         agy = shutil.which("agy")
@@ -211,17 +220,27 @@ def run(args):
         result["hosts"][name] = inspect_host(name,root,config)
     if args.action == "doctor":
         check = core.probe(root,cli_only=profile=="cli",antigravity=sidebar)
+        if "kimi-work" in result["hosts"]:
+            import setup_kimi
+            setup_kimi.verify_launcher(root, result["hosts"]["kimi-work"], payload.TEMPLATES["kimi-work"])
         ok = check["ok"] and all(v["status"]=="current" for v in result["hosts"].values())
         return dict(result, status="verified" if ok else "attention", probe=check)
+    item = result["hosts"].get("kimi-work")
+    if item:
+        import setup_kimi
+        node = item["node_runtime"] = setup_kimi.node_plan()
+        if node["status"] == "missing":
+            item.update(status="unavailable", reason="未找到可运行的 node.exe，请先安装 Node.js。")
+        elif node["status"] == "replace" and not args.replace:
+            item.update(status="conflict", reason="Kimi Work 的 node.exe 无法运行。核对后可用 --replace 备份替换。")
     try:
         op = core.action(current, MANIFEST["version"], profile, upgrade=args.upgrade, repair=args.repair)
     except ValueError as exc:
         return dict(result, status="blocked", error=str(exc))
-    if "kimi-work" in hosts and result["hosts"]["kimi-work"]["status"] != "unavailable":
-        import setup_kimi
+    if item and item["status"] != "unavailable":
         desired = current["version"] if op=="reuse" else MANIFEST["version"]
         if setup_kimi.needs_replace(root,payload.TEMPLATES["kimi-work"],desired):
-            result["hosts"]["kimi-work"] = {"status":"conflict","reason":"插件源需要替换，请先核对原文件及版本。"}
+            item.update(status="conflict", reason="插件源需要替换，请先核对原文件及版本。")
     blocked = [name for name, info in result["hosts"].items() if info["status"]=="unavailable"
                or (info["status"]=="conflict" and not args.replace)]
     if blocked:
@@ -248,7 +267,7 @@ def run(args):
                 return dict(result,status="partial",next_step="核心自检已通过。请逐项核对失败和待接入的助手。")
             result["hosts"][name] = entry
             # Keep a local inventory, never the contents of a host's config.
-            if entry["status"] != "manual":
+            if entry["status"] not in ("manual", "attention"):
                 state["hosts"][name] = {"adapter": HOSTS[name]["adapter"]}
                 if name == "generic" and args.config:
                     state["hosts"][name]["config"] = str(args.config.expanduser().resolve())
@@ -256,6 +275,8 @@ def run(args):
             result["linked_hosts"] = sorted(state["hosts"])
             core.write_json(root/core.STATE,state)
     pending = [k for k,v in result["hosts"].items() if v["status"]=="manual"]
+    if any(v["status"] == "attention" for v in result["hosts"].values()):
+        return dict(result,status="attention",pending=pending,next_step="核心自检已通过，请核对宿主启动结果与插件安装记录。")
     if pending:
         return dict(result,status="manual",pending=pending,next_step="按对应宿主说明完成手动接入。")
     return dict(result,status="verified",next_step="CLI 已通过自检。" if profile=="cli" else
@@ -287,7 +308,7 @@ def describe(result):
         check = result["probe"]
         print("本机自检",check.get("error") or ("CLI 正常" + (f' · {check["tools"]} 个 MCP 工具' if check["mcp"] else "")))
     for name, item in result.get("hosts",{}).items():
-        print(HOSTS[name]["name"],item.get("reason") or item.get("next_step") or
+        print(HOSTS[name]["name"]," ".join(filter(None, [item.get("reason"), item.get("next_step")])) or
               {"registered":"已注册","unchanged":"已接入","current":"已就绪","manual":"需要手动接入"}.get(item["status"],item["status"]))
         if item.get("source"):
             print("插件源",item["source"])
@@ -295,6 +316,18 @@ def describe(result):
             print(json.dumps({"mcpServers":item["mcpServers"]},ensure_ascii=False,indent=2))
         if item.get("backup"):
             print("原配置备份",item["backup"])
+        if item.get("node_runtime",{}).get("provisioned"):
+            print("Node 运行器", "已部署 node.exe 到 Kimi Work 可见的", item["node_runtime"]["path"])
+        elif item.get("node_runtime",{}).get("status") in ("copy","replace"):
+            print("Node 运行器计划部署到", item["node_runtime"]["path"])
+        if item.get("node_runtime",{}).get("backup"):
+            print("原 Node 运行器备份", item["node_runtime"]["backup"])
+        if item.get("launcher_probe",{}).get("ok"):
+            launch = item["launcher_probe"]
+            print("本机启动器自检", f'已通过 · {launch["tools"]} 个工具 · 当前会话仍需验证')
+        if item.get("last_host_failure"):
+            event = item["last_host_failure"]
+            print("宿主最近一次失败记录", event["time"], event["reason"])
     if result.get("next_step"):
         print(result["next_step"])
     if result.get("archive"):

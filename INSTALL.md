@@ -17,7 +17,7 @@
 | Codex | `codex` | 使用本机 Codex CLI 注册用户级 MCP |
 | Antigravity | `antigravity` | 安装带图标的原生插件和侧栏，服务名 rongda_agent |
 | Kimi Code | `kimi-code` | 注册用户级 MCP，有需要时再打开内置浏览器面板 |
-| Kimi Work | `kimi-work` | 仅 Windows，需要 Node.js。生成个人插件源，在客户端完成登记与启用 |
+| Kimi Work | `kimi-work` | 仅 Windows，需要 Node.js。首次接入建议使用独立核心，按下方 Kimi Work 步骤启用个人插件 |
 | Cursor | `cursor` | 合并用户级 MCP 配置 |
 | 其他支持标准 MCP 的应用 | `generic` | 返回 stdio 配置，或用 `--config` 指定明确的 JSON 文件 |
 | 仅使用命令行 | `cli` | 不注册宿主，不要求 MCP 依赖 |
@@ -41,7 +41,18 @@ Windows 也可用 `py -3 -B -X utf8 install.py install --host HOST --json` 或 `
 | `needs_selection` | 只询问目标助手。 |
 | `blocked`、`partial`、`attention`、`error` | 说明哪些已完成、哪些未完成及原因。保留其他配置，勿盲目覆盖。 |
 
-未完成或需要选择时退出码为 2，标准输出仍有 JSON。安装与自检不需要荣大登录。不要请求账号、验证码、令牌，不调用云端业务工具。用户以后可以自己说「登录荣大」。
+待办、选择或出错时退出码都是 2。即使退出码非零，也要读取标准输出的 JSON 并按 `status` 处理。安装与自检不需要荣大登录。不要请求账号、验证码、令牌，不调用云端业务工具。
+
+### Windows 上的 Kimi Work
+
+**升级已有插件**时，先用新版安装器执行 `python -B -X utf8 install.py detect --host kimi-work --json` 确认原目录。沿用原安装位置。用户已同意升级核心并替换旧插件源时，独立安装可执行 `python -B -X utf8 install.py install --host kimi-work --isolated --upgrade --replace --json`，自定义目录将 `--isolated` 改成原 `--target`。安装器保留被替换的插件源，回执中的 `backup` 指向备份。请接着完成下方第 2 至 4 步。
+
+1. 从 GitHub 仓库或通用 ZIP 解压目录执行 `python -B -X utf8 install.py install --host kimi-work --isolated --json`。独立核心放在 `%LOCALAPPDATA%\Rongda\hosts\kimi-work`。安装器查找并验证原生 Node.js，按需将副本放入 `~/.kimi-work/bin/node.exe`，已有可用副本直接复用。不会修改用户或系统 PATH。已损坏的副本需明确指定 `--replace` 才会备份并替换。
+2. 首次返回 **`manual` 和退出码 2** 是正常待办。读取 `hosts["kimi-work"].next_step`。若需登记，请让 Plugin Builder 校验并登记回执中的 `source`，Windows 优先使用其 `register_personal.py`，Git Bash 的 `register_personal.sh` 可能把可运行的 `.cmd` 误判为不可执行。由用户在「插件 → 个人」安装、更新或启用「荣大智慧云（体验版）」。
+3. 启用后执行 `python -B -X utf8 install.py doctor --host kimi-work --isolated --json`。自定义位置沿用原 `--target`。单独指定此宿主并省略目录时，安装器优先匹配已启用插件对应的共享或独立核心。核对回执的 `root`、`source`、`market_source` 和 `managed_root`，分别对应核心、生成的插件源、个人市场来源和宿主管理的副本。
+4. `probe` 检查核心，`launcher_probe` 在精简 PATH 下实测受管的 Node → Python → MCP 启动链和实时面板工具。两项通过后重载插件，必要时新开会话，调用 `rongda_help(topic="route")` 确认当前会话可用。
+
+**出现 `attention` 时**，先看宿主回执。若 `last_host_failure` 为 `spawn node.exe ENOENT`，核对时间和 Node 副本。仅最近 15 分钟内且在副本创建或修改后、尚无后续成功记录的失败会影响本次判定。不要把清单中的 `node.exe` 改成绝对路径，宿主可能直接忽略该 MCP。若 `legacy_plugins` 列出旧版，请按插件 ID 在 Kimi Work 插件管理中停用或卸载。界面不可见时请让宿主按安装记录处理，不直接删除目录或改写 `installed.json`。排障时只分享错误类别和时间。
 
 ## 4. 复用、预演和升级
 
