@@ -14,14 +14,14 @@
 
 <div align="center">
 
-[![下载 Rongda Agent v1.5.25](https://img.shields.io/badge/下载-v1.5.25-1665D8?style=for-the-badge&logo=github)](https://github.com/Verlaski/rongda-agent/releases/download/v1.5.25/rongda-agent-1.5.25.zip)
+[![下载 Rongda Agent v1.5.26](https://img.shields.io/badge/下载-v1.5.26-1665D8?style=for-the-badge&logo=github)](https://github.com/Verlaski/rongda-agent/releases/download/v1.5.26/rongda-agent-1.5.26.zip)
 [![License Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-2563EB?style=for-the-badge)](./LICENSE)
 ![Python 3.11 / 3.12](https://img.shields.io/badge/Python-3.11%20%7C%203.12-3776AB?style=for-the-badge&logo=python&logoColor=white)
 ![Windows 和 macOS](https://img.shields.io/badge/Windows-macOS-087F79?style=for-the-badge)
 
 </div>
 
-[开始使用](#开始使用) · [本次更新](https://github.com/Verlaski/rongda-agent/releases/tag/v1.5.25) · [客户端功能对照](./docs/USER_GUIDE.md#客户端功能对照) · [终端安装](#终端安装)
+[开始使用](#开始使用) · [本次更新](https://github.com/Verlaski/rongda-agent/releases/tag/v1.5.26) · [客户端功能对照](./docs/USER_GUIDE.md#客户端功能对照) · [终端安装](#终端安装)
 
 ## 让 AI 助手帮你安装
 
@@ -33,13 +33,13 @@
 
 **正在执行安装的 AI 助手，请先阅读 [INSTALL.md](./INSTALL.md)。** [机器可读清单](./install-manifest.json) 列出了可选宿主。Kimi Work 首次安装返回 `manual`（退出码 2）时，按回执登记并启用个人插件，再运行 `doctor` 验证启动器。
 
-## v1.5.25 更新
+## v1.5.26 更新
 
-**Windows 版 Kimi Work 现在能分别检查荣大核心和插件启动器。** 安装器会为 Kimi Work 准备可用的 Node.js 运行文件，保留系统和用户 PATH，识别仍在后台启用的旧版插件。
+**在 Antigravity 桌面端左上角点「荣大智慧云」，无需打开对话就能全页浏览项目。** 入口位于「插件」下方。需要边改稿边查资料时，仍可从对话右侧的「+」打开同一面板。
 
-已安装的用户可用 `python install.py doctor --host kimi-work --json` 核对实际使用的核心和插件目录。升级后请在个人插件页完成更新，再开新会话验证荣大帮助。
+升级后重新加载 `rongda_agent`，让客户端刷新入口。Codex 和其他宿主继续使用原有的对话卡片。
 
-[查看完整更新说明](./CHANGELOG.md) · [下载 v1.5.25](https://github.com/Verlaski/rongda-agent/releases/tag/v1.5.25)
+[查看完整更新说明](./CHANGELOG.md) · [下载 v1.5.26](https://github.com/Verlaski/rongda-agent/releases/tag/v1.5.26)
 
 ## 关于 Rongda Agent
 
@@ -119,13 +119,13 @@ Agent 可以主动申请荣大智慧云的本地编辑锁，在编辑期间保�
 
 ## 开始使用
 
-1. **安装**　下载 [Windows 和 macOS 通用安装包](https://github.com/Verlaski/rongda-agent/releases/download/v1.5.25/rongda-agent-1.5.25.zip)，解压后按[终端安装](#终端安装)运行一次安装器，重新加载 AI 助手的荣大连接器。
+1. **安装**　下载 [Windows 和 macOS 通用安装包](https://github.com/Verlaski/rongda-agent/releases/download/v1.5.26/rongda-agent-1.5.26.zip)，解压后按[终端安装](#终端安装)运行一次安装器，重新加载 AI 助手的荣大连接器。
 2. **登录**　在对话里输入“登录荣大”，如果登录卡片已收起，点「展开」显示二维码，再用荣大智慧云 App 扫码并在手机上确认。已登录时可直接使用。
 3. **选择文件**　回复“已登录”查看有权限访问的组织和项目。可从目录选择文件，也可直接提供文件地址。支持交互卡片的助手会在对话中展示操作结果。
 
 **已有用户升级**　对 AI 助手说“把荣大 Agent 更新到最新正式版”。完成后重载荣大连接器并打开新对话。若有正在进行的编辑或排队任务，请先完成或取消。
 
-[查看完整用户指南](./docs/USER_GUIDE.md) · [查看 v1.5.25 更新说明](https://github.com/Verlaski/rongda-agent/releases/tag/v1.5.25)
+[查看完整用户指南](./docs/USER_GUIDE.md) · [查看 v1.5.26 更新说明](https://github.com/Verlaski/rongda-agent/releases/tag/v1.5.26)
 
 <sub>独立开发的第三方工具，非荣大官方出品。访问范围以当前登录账号的权限为准。</sub>
 

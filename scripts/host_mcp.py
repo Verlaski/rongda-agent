@@ -43,7 +43,7 @@ def html(*, pane=False):
 
 def register_views(app):
     for uri, name, render in ((URI, "荣大智慧云 · 项目文档", lambda: html()),
-                              (PANE_URI, "荣大智慧云 · 侧栏", lambda: html(pane=True))):
+                              (PANE_URI, "荣大智慧云 · 项目面板", lambda: html(pane=True))):
         app.resource(uri, name=name, mime_type=MIME, meta={"ui": {"prefersBorder": uri == URI}})(render)
     app.tool(
         meta={"ui": {"visibility": ["app"]}},
@@ -175,6 +175,7 @@ class RongdaServer(FastMCP):
                 tool.meta = {**meta, "ui": {**meta.get("ui", {}), "visibility": ["app"]}}
             if sidebar and tool.name == OPEN_PANEL:
                 tool.meta = {**card_meta(PANE_URI), **sidebar.entrypoint()}
+                tool.meta["ui"]["visibility"] = ["model", "app"]
             # Compact the wire schema, leaving FastMCP's validation models untouched.
             for attr in ("inputSchema", "outputSchema"):
                 schema = getattr(tool, attr, None)

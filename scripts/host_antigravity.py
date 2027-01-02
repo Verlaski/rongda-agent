@@ -3,13 +3,14 @@
 import os
 
 EXTENSION = "com.google.antigravity/ui"
+PANEL_ENTRIES = ("aux_pane", "global")
 
 
 def supports_sidebar(groups):
     for group in groups:
         ui = group.get(EXTENSION)
         entries = ui.get("entrypoints") if isinstance(ui, dict) else None
-        if isinstance(entries, list) and "aux_pane" in entries:
+        if isinstance(entries, list) and any(kind in entries for kind in PANEL_ENTRIES):
             return True
     # The plugin-only environment is set by our installer. Some App versions
     # enumerate tools before sending their capability declaration.
@@ -17,7 +18,10 @@ def supports_sidebar(groups):
 
 
 def entrypoint():
-    return {EXTENSION: {"entrypoints": [{"type": "aux_pane", "title": "荣大智慧云"}]}}
+    # Antigravity chooses the surface. Both launch the same panel with {}.
+    return {EXTENSION: {"entrypoints": [
+        {"type": kind, "title": "荣大智慧云"} for kind in PANEL_ENTRIES
+    ]}}
 
 
 def queue_options(app):

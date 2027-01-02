@@ -15,7 +15,7 @@
 | 当前助手 | 传给 --host 的值 | 接入方式 |
 | --- | --- | --- |
 | Codex | `codex` | 使用本机 Codex CLI 注册用户级 MCP |
-| Antigravity | `antigravity` | 安装带图标的原生插件和侧栏，服务名 rongda_agent |
+| Antigravity | `antigravity` | 安装原生插件，重新加载 `rongda_agent` 后可从左上角全页入口或对话右侧栏打开 |
 | Kimi Code | `kimi-code` | 注册用户级 MCP，有需要时再打开内置浏览器面板 |
 | Kimi Work | `kimi-work` | 仅 Windows，需要 Node.js。首次接入建议使用独立核心，按下方 Kimi Work 步骤启用个人插件 |
 | Cursor | `cursor` | 合并用户级 MCP 配置 |

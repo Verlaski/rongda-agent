@@ -71,7 +71,7 @@ def _handshake(proc, report, antigravity, *, kimi_work=False):
 
     ext = {"io.modelcontextprotocol/ui": {"mimeTypes": [MIME]}}
     if antigravity:
-        ext[AUX] = {"entrypoints": ["aux_pane"]}
+        ext[AUX] = {"entrypoints": ["aux_pane", "global"]}
     init = request("initialize", dict(protocolVersion="2025-11-25", capabilities={"extensions": ext},
                                      clientInfo={"name": "rongda-setup", "version": "1"}))
     _check(init.get("serverInfo", {}).get("name") == "rongda", "MCP 服务名称与荣大不符。")
@@ -92,12 +92,13 @@ def _handshake(proc, report, antigravity, *, kimi_work=False):
     props = tools["list_documents"]["inputSchema"]["properties"]
     report["directory_filters"] = {"folders_only", "prefix", "include_counts"} <= props.keys()
     report["panel"] = PANEL in tools
-    panes = [name for name, tool in tools.items()
-             if any(e.get("type") == "aux_pane"
-                    for e in tool.get("_meta", {}).get(AUX, {}).get("entrypoints", []))]
     if antigravity:
-        _check(panes == [PANEL] and not tools[PANEL]["inputSchema"].get("required"),
-               "Antigravity 需要唯一且支持空参数的荣大侧栏入口。")
+        entries = [(name, e.get("type")) for name, tool in tools.items()
+                   for e in tool.get("_meta", {}).get(AUX, {}).get("entrypoints", [])]
+        _check(len(entries) == 2 and set(entries) == {(PANEL, "aux_pane"), (PANEL, "global")}
+               and PANEL in model and not tools[PANEL]["inputSchema"].get("required"),
+               "Antigravity 需要同一个可空参打开的荣大全局入口和右侧栏入口。")
+        report["entrypoints"] = [kind for _, kind in entries]
     # Never call open_rongda_panel: it could query cloud projects or launch a browser.
     help_result = request("tools/call", {"name": "rongda_help", "arguments": {"topic": "route"}})
     _check(any("list_documents" in c.get("text", "") for c in help_result.get("content", [])),
